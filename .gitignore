@@ -1,0 +1,8 @@
+.DS_Store
+build/
+app/.build/
+app/.swiftpm/
+core/bin/
+data/*.mmdb
+*.sock
+*.log

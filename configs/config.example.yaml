@@ -1,0 +1,89 @@
+# FlowTap daemon (flowtapd) configuration example
+# Copy to ~/.config/flowtap/config.yaml and adjust as needed.
+
+# Unix domain socket path for FlowTap GUI <-> flowtapd IPC
+socket_path: /var/run/flowtapd.sock
+
+# Offline GeoIP MMDB path (DB-IP Country Lite or MaxMind GeoLite2)
+geoip_path: ~/.config/flowtap/dbip-country-lite.mmdb
+
+# Local HTTP/SOCKS5 proxy address for exit IP probing.
+# Leave empty to auto-detect (127.0.0.1:7890, 7897, 6152, 1087, 1080).
+local_proxy_addr: ""
+
+# Clash / Mihomo External Controller API address.
+# Leave empty to auto-detect (http://127.0.0.1:9090 or http://127.0.0.1:9097).
+clash_api_addr: ""
+clash_api_secret: ""
+
+# Capture interface specification ("auto" selects physical + active TUN interfaces)
+interface_spec: auto
+
+# Background live exit IP probe interval in seconds
+probe_interval_seconds: 30
+
+# Application matching rules
+app_rules:
+  - id: claude-cli
+    name: Claude Code CLI
+    match_kind: commandKeyword
+    pattern: claude
+    include_children: true
+    enabled: true
+  - id: claude-app
+    name: Claude.app
+    match_kind: bundlePath
+    pattern: /Applications/Claude.app
+    include_children: true
+    enabled: true
+  - id: chrome
+    name: Chrome（域名命中）
+    match_kind: domainOnly
+    pattern: /Applications/Google Chrome.app
+    include_children: false
+    only_matched_domains: true
+    enabled: true
+  - id: antigravity
+    name: Antigravity
+    match_kind: bundlePath
+    pattern: /Applications/Antigravity.app
+    include_children: true
+    only_matched_domains: true
+    enabled: true
+  - id: codex
+    name: Codex
+    match_kind: commandKeyword
+    pattern: codex
+    include_children: true
+    only_matched_domains: false
+    enabled: true
+
+# Domain matching rules (wildcards like *.anthropic.com also match the apex domain)
+domain_rules:
+  - id: d1
+    pattern: "*.anthropic.com"
+    enabled: true
+  - id: d2
+    pattern: "*.claude.ai"
+    enabled: true
+  - id: d3
+    pattern: "*.claude.com"
+    enabled: true
+  - id: d4
+    pattern: "*.claudeusercontent.com"
+    enabled: true
+  - id: d5
+    pattern: statsig.anthropic.com
+    enabled: true
+  - id: d6
+    pattern: "*.googleapis.com"
+    enabled: true
+  - id: d7
+    pattern: "*.openai.com"
+    enabled: true
+  - id: d8
+    pattern: "*.chatgpt.com"
+    enabled: true
+
+# Ignored domains (never reported or counted as direct leaks)
+ignored_domains: []

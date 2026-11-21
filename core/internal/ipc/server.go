@@ -1,0 +1,297 @@
+package ipc
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"github.com/kouxh/flowtap/core/internal/audit"
+	"github.com/kouxh/flowtap/core/internal/config"
+	"github.com/kouxh/flowtap/core/internal/probe"
+)
+
+type StatusPayload struct {
+	Monitoring   bool           `json:"monitoring"`
+	GeoIPReady   bool           `json:"geoipReady"`
+	CaptureError string         `json:"captureError,omitempty"`
+	Probe        probe.Snapshot `json:"probe"`
+}
+
+type EventMessage struct {
+	Type           string              `json:"type"`
+	ID             string              `json:"id,omitempty"`
+	OK             *bool               `json:"ok,omitempty"`
+	Error          string              `json:"error,omitempty"`
+	Status         *StatusPayload      `json:"status,omitempty"`
+	Flow           *audit.FlowRecord   `json:"flow,omitempty"`
+	Flows          []audit.FlowRecord  `json:"flows,omitempty"`
+	AppRules       []config.AppRule    `json:"appRules,omitempty"`
+	DomainRules    []config.DomainRule `json:"domainRules,omitempty"`
+	IgnoredDomains []config.DomainRule `json:"ignoredDomains,omitempty"`
+}
+
+type ClientRequest struct {
+	ID             string              `json:"id"`
+	Method         string              `json:"method"`
+	Enabled        *bool               `json:"enabled,omitempty"`
+	AppRules       []config.AppRule    `json:"appRules,omitempty"`
+	DomainRules    []config.DomainRule `json:"domainRules,omitempty"`
+	IgnoredDomains []config.DomainRule `json:"ignoredDomains,omitempty"`
+}
+
+type Handler interface {
+	Snapshot() (StatusPayload, []audit.FlowRecord, []config.AppRule, []config.DomainRule, []config.DomainRule)
+	SetMonitoring(enabled bool)
+	ProbeNow(ctx context.Context) StatusPayload
+	UpdateRules(appRules []config.AppRule, domainRules []config.DomainRule, ignoredDomains []config.DomainRule) error
+	ClearFlows()
+	RequestRestart()
+}
+
+type clientSub struct {
+	ch chan []byte
+}
+
+type Server struct {
+	socketPath string
+	handler    Handler
+	ln         net.Listener
+
+	mu   sync.Mutex
+	subs map[*clientSub]struct{}
+}
+
+func NewServer(socketPath string, handler Handler) *Server {
+	return &Server{
+		socketPath: socketPath,
+		handler:    handler,
+		subs:       make(map[*clientSub]struct{}),
+	}
+}
+
+func (s *Server) Start(ctx context.Context) error {
+	if err := os.MkdirAll(filepath.Dir(s.socketPath), 0o755); err != nil {
+		return err
+	}
+	_ = os.Remove(s.socketPath)
+
+	ln, err := net.Listen("unix", s.socketPath)
+	if err != nil {
+		return err
+	}
+	// Allow non-root GUI FlowTap.app owned by local user to connect over Unix socket.
+	_ = os.Chmod(s.socketPath, 0o666)
+	s.ln = ln
+
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+		_ = os.Remove(s.socketPath)
+	}()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+					return
+				}
+				continue
+			}
+			go s.serveConn(ctx, conn)
+		}
+	}()
+
+	return nil
+}
+
+func (s *Server) Close() error {
+	var err error
+	if s.ln != nil {
+		err = s.ln.Close()
+	}
+	_ = os.Remove(s.socketPath)
+	return err
+}
+
+func (s *Server) BroadcastFlow(flow audit.FlowRecord) {
+	s.broadcast(EventMessage{
+		Type: "flow",
+		Flow: &flow,
+	})
+}
+
+func (s *Server) BroadcastStatus(status StatusPayload) {
+	s.broadcast(EventMessage{
+		Type:   "status",
+		Status: &status,
+	})
+}
+
+func (s *Server) BroadcastSnapshot() {
+	st, flows, apps, domains, ignored := s.handler.Snapshot()
+	s.broadcast(EventMessage{
+		Type:           "snapshot",
+		Status:         &st,
+		Flows:          flows,
+		AppRules:       apps,
+		DomainRules:    domains,
+		IgnoredDomains: ignored,
+	})
+}
+
+func (s *Server) broadcast(msg EventMessage) {
+	line, err := encodeLine(msg)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	for sub := range s.subs {
+		select {
+		case sub.ch <- line:
+		default:
+			// Slow consumer: drop oldest-unconsumed frame rather than blocking capture loop.
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) serveConn(ctx context.Context, conn net.Conn) {
+	defer conn.Close()
+
+	sub := &clientSub{ch: make(chan []byte, 256)}
+	s.mu.Lock()
+	s.subs[sub] = struct{}{}
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.subs, sub)
+		s.mu.Unlock()
+	}()
+
+	done := make(chan struct{})
+	defer close(done)
+
+	// Writer loop
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case line := <-sub.ch:
+				if _, err := conn.Write(line); err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
+
+	// Push full initial snapshot immediately on connect
+	st, flows, apps, domains, ignored := s.handler.Snapshot()
+	if line, err := encodeLine(EventMessage{
+		Type:           "snapshot",
+		Status:         &st,
+		Flows:          flows,
+		AppRules:       apps,
+		DomainRules:    domains,
+		IgnoredDomains: ignored,
+	}); err == nil {
+		select {
+		case sub.ch <- line:
+		default:
+		}
+	}
+
+	// Reader loop (NDJSON client requests)
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		raw := scanner.Bytes()
+		if len(raw) == 0 {
+			continue
+		}
+		var req ClientRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			s.sendAck(sub, "", false, "invalid json")
+			continue
+		}
+		s.dispatchRequest(ctx, sub, req)
+	}
+}
+
+func (s *Server) dispatchRequest(ctx context.Context, sub *clientSub, req ClientRequest) {
+	switch req.Method {
+	case "ping":
+		s.sendAck(sub, req.ID, true, "")
+
+	case "set_monitoring":
+		if req.Enabled == nil {
+			s.sendAck(sub, req.ID, false, "missing enabled")
+			return
+		}
+		s.handler.SetMonitoring(*req.Enabled)
+		s.sendAck(sub, req.ID, true, "")
+		st, _, _, _, _ := s.handler.Snapshot()
+		s.BroadcastStatus(st)
+
+	case "probe_now":
+		s.sendAck(sub, req.ID, true, "")
+		go func() {
+			st := s.handler.ProbeNow(ctx)
+			s.BroadcastStatus(st)
+		}()
+
+	case "update_rules":
+		if err := s.handler.UpdateRules(req.AppRules, req.DomainRules, req.IgnoredDomains); err != nil {
+			s.sendAck(sub, req.ID, false, err.Error())
+			return
+		}
+		s.sendAck(sub, req.ID, true, "")
+		s.BroadcastSnapshot()
+
+	case "clear_flows":
+		s.handler.ClearFlows()
+		s.sendAck(sub, req.ID, true, "")
+		s.BroadcastSnapshot()
+
+	case "restart":
+		s.sendAck(sub, req.ID, true, "")
+		go s.handler.RequestRestart()
+
+	default:
+		s.sendAck(sub, req.ID, false, "unknown method")
+	}
+}
+
+func (s *Server) sendAck(sub *clientSub, id string, ok bool, errMsg string) {
+	line, err := encodeLine(EventMessage{
+		Type:  "ack",
+		ID:    id,
+		OK:    &ok,
+		Error: errMsg,
+	})
+	if err != nil {
+		return
+	}
+	select {
+	case sub.ch <- line:
+	default:
+	}
+}
+
+func encodeLine(v any) ([]byte, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}

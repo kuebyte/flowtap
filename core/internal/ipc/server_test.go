@@ -1,0 +1,114 @@
+package ipc
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/kouxh/flowtap/core/internal/audit"
+	"github.com/kouxh/flowtap/core/internal/config"
+)
+
+type fakeHandler struct {
+	monitoring bool
+	flows      []audit.FlowRecord
+	apps       []config.AppRule
+	domains    []config.DomainRule
+	ignored    []config.DomainRule
+}
+
+func (f *fakeHandler) Snapshot() (StatusPayload, []audit.FlowRecord, []config.AppRule, []config.DomainRule, []config.DomainRule) {
+	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}, f.flows, f.apps, f.domains, f.ignored
+}
+func (f *fakeHandler) SetMonitoring(enabled bool) { f.monitoring = enabled }
+func (f *fakeHandler) ProbeNow(ctx context.Context) StatusPayload {
+	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}
+}
+func (f *fakeHandler) UpdateRules(a []config.AppRule, d []config.DomainRule, ign []config.DomainRule) error {
+	f.apps = a
+	f.domains = d
+	f.ignored = ign
+	return nil
+}
+func (f *fakeHandler) ClearFlows()     { f.flows = nil }
+func (f *fakeHandler) RequestRestart() {}
+
+func TestUnixSocketIPC(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "flowtapd.sock")
+	h := &fakeHandler{
+		monitoring: true,
+		apps:       config.Default().AppRules,
+		domains:    config.Default().DomainRules,
+	}
+	srv := NewServer(sock, h)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer srv.Close()
+
+	conn, err := net.DialTimeout("unix", sock, time.Second)
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	line, err := reader.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	var snap EventMessage
+	if err := json.Unmarshal(line, &snap); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	if snap.Type != "snapshot" || snap.Status == nil || !snap.Status.Monitoring {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+
+	// Send set_monitoring=false
+	_, _ = conn.Write([]byte(`{"id":"1","method":"set_monitoring","enabled":false}` + "\n"))
+	line, err = reader.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read ack: %v", err)
+	}
+	var ack EventMessage
+	_ = json.Unmarshal(line, &ack)
+	if ack.Type != "ack" || ack.OK == nil || !*ack.OK {
+		t.Fatalf("unexpected ack: %+v", ack)
+	}
+
+	// Broadcast a live flow
+	srv.BroadcastFlow(audit.FlowRecord{
+		ID:           "f-1",
+		Timestamp:    time.Now(),
+		TargetDomain: "api.anthropic.com",
+		ExitIP:       "104.28.214.89",
+		PathKind:     audit.PathProxy,
+	})
+
+	// Expect status + flow
+	sawFlow := false
+	for i := 0; i < 3; i++ {
+		line, err = reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read event %d: %v", i, err)
+		}
+		var ev EventMessage
+		_ = json.Unmarshal(line, &ev)
+		if ev.Type == "flow" && ev.Flow != nil && ev.Flow.TargetDomain == "api.anthropic.com" {
+			sawFlow = true
+			break
+		}
+	}
+	if !sawFlow {
+		t.Fatalf("did not receive broadcast flow event")
+	}
+}

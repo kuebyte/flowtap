@@ -37,11 +37,26 @@ enum FlowPathFilter: String, CaseIterable, Identifiable {
 @MainActor
 @Observable
 final class AppStore {
-    // Core Monitoring State
+    // Core Monitoring & Daemon State
     var isMonitoring: Bool = true {
+        didSet {
+            onMenuBarStateDidChange?()
+            if !suppressIPCWrite && daemonConnected {
+                daemonClient.send(IPCRequest(
+                    id: UUID().uuidString,
+                    method: "set_monitoring",
+                    enabled: isMonitoring
+                ))
+            }
+        }
+    }
+    var daemonConnected: Bool = false {
         didSet { onMenuBarStateDidChange?() }
     }
-    var daemonConnected: Bool = false
+    var isStartingDaemon: Bool = false
+    var daemonErrorMessage: String? = nil
+    var liveStatus: DaemonStatusPayload? = nil
+
     var isProbing: Bool = false
     var probeToast: String? = nil
 
@@ -66,7 +81,17 @@ final class AppStore {
     // Monitored Rules & Captured Flows
     var appRules: [MonitoredAppRule] = []
     var domainRules: [DomainRule] = []
+    var ignoredDomains: [DomainRule] = []
     var flows: [FlowRecord] = []
+
+    // Undo support for accidental 1-click domain ignore
+    struct IgnoredUndoState: Equatable {
+        let ruleID: String
+        let pattern: String
+        let removedFlows: [FlowRecord]
+    }
+    var recentIgnoreUndo: IgnoredUndoState? = nil
+    private var undoDismissTask: Task<Void, Never>? = nil
 
     // Callbacks wired by AppDelegate
     var onMenuBarStateDidChange: (() -> Void)?
@@ -74,23 +99,107 @@ final class AppStore {
     var onOpenMainWindow: (() -> Void)?
 
     private let daemonClient = DaemonClient()
+    private var suppressIPCWrite = false
+    private var hasReceivedLiveSnapshot = false
 
     init() {
         loadDefaultPreviewData()
         selectedFlowID = flows.first?.id
 
-        daemonClient.onStateChange = { [weak self] st in
-            self?.daemonConnected = (st == .connected)
-        }
-        daemonClient.onFlowEvent = { [weak self] flow in
-            guard let self, self.isMonitoring else { return }
-            self.flows.insert(flow, at: 0)
-            if self.flows.count > 500 {
-                self.flows.removeLast(self.flows.count - 500)
+        daemonClient.start(
+            onStateChange: { [weak self] st in
+                guard let self else { return }
+                let wasConnected = self.daemonConnected
+                self.daemonConnected = (st == .connected)
+                if self.daemonConnected {
+                    self.daemonErrorMessage = nil
+                    self.isStartingDaemon = false
+                } else if wasConnected {
+                    // Daemon stopped; keep last observed live state cleanly
+                    self.liveStatus = nil
+                }
+            },
+            onEvent: { [weak self] ev in
+                self?.handleDaemonEvent(ev)
             }
-            self.onMenuBarStateDidChange?()
+        )
+    }
+
+    func shutdown() {
+        daemonClient.stop()
+    }
+
+    // MARK: - Daemon Event Handling
+
+    private func handleDaemonEvent(_ ev: IPCEvent) {
+        switch ev.type {
+        case "snapshot":
+            hasReceivedLiveSnapshot = true
+            if let st = ev.status {
+                applyDaemonStatus(st)
+            }
+            if let liveApps = ev.appRules {
+                appRules = liveApps
+            }
+            if let liveDomains = ev.domainRules {
+                domainRules = liveDomains
+            }
+            if let liveIgnored = ev.ignoredDomains {
+                ignoredDomains = liveIgnored
+            }
+            flows = ev.flows ?? []
+            if selectedFlowID == nil || !flows.contains(where: { $0.id == selectedFlowID }) {
+                selectedFlowID = flows.first?.id
+            }
+            onMenuBarStateDidChange?()
+
+        case "status":
+            if let st = ev.status {
+                applyDaemonStatus(st)
+            }
+            onMenuBarStateDidChange?()
+
+        case "flow":
+            guard let flow = ev.flow else { return }
+            if !hasReceivedLiveSnapshot {
+                hasReceivedLiveSnapshot = true
+                flows = []
+            }
+            if let existingIdx = flows.firstIndex(where: { $0.id == flow.id }) {
+                flows.remove(at: existingIdx)
+            }
+            flows.insert(flow, at: 0)
+            if flows.count > 500 {
+                flows.removeLast(flows.count - 500)
+            }
+            if selectedFlowID == nil {
+                selectedFlowID = flow.id
+            }
+            onMenuBarStateDidChange?()
+
+        default:
+            break
         }
-        daemonClient.connectIfAvailable()
+    }
+
+    private func applyDaemonStatus(_ st: DaemonStatusPayload) {
+        liveStatus = st
+        if let capErr = st.captureError, !capErr.isEmpty {
+            daemonErrorMessage = capErr
+        } else {
+            daemonErrorMessage = nil
+        }
+        suppressIPCWrite = true
+        isMonitoring = st.monitoring
+        suppressIPCWrite = false
+        if isProbing {
+            isProbing = false
+            probeToast = "已更新"
+            Task {
+                try? await Task.sleep(for: .milliseconds(1200))
+                if !self.isProbing { self.probeToast = nil }
+            }
+        }
     }
 
     // MARK: - Computed Scope Options & Summaries
@@ -99,46 +208,64 @@ final class AppStore {
         var opts: [ScopeDropdownOption] = []
 
         let allSum = summary(for: "all")
+        let allMeta: String
+        if allSum.totalFlows == 0 {
+            allMeta = daemonConnected ? "等待流量" : "0 出口"
+        } else {
+            allMeta = "\(allSum.uniqueExitCount) 出口"
+        }
         opts.append(
             ScopeDropdownOption(
                 id: "all",
                 label: "全部监听目标",
-                shortMeta: "\(allSum.uniqueExitCount) 出口",
+                shortMeta: allMeta,
                 dotColor: allSum.directCount > 0 ? palette.red : (allSum.uniqueExitCount > 1 ? palette.amber : palette.green),
                 isAlert: allSum.directCount > 0
             )
         )
 
-        for rule in appRules where rule.enabled {
-            let sum = summary(for: rule.id)
-            let meta: String
-            let dot: Color
-            if sum.directCount > 0 {
-                meta = "\(sum.directCount) 直连"
-                dot = palette.red
-            } else if sum.uniqueExitCount > 1 {
-                let countries = Array(NSOrderedSet(array: sum.distribution.map(\.countryName))) as? [String] ?? []
-                meta = countries.prefix(2).joined(separator: " / ")
-                dot = palette.amber
-            } else if sum.totalFlows > 0 {
-                meta = "单一\(sum.heroCountryName)"
-                dot = palette.green
-            } else {
-                meta = "待捕获"
-                dot = palette.mutedText
-            }
+        var listedIDs = Set<String>(["all"])
 
-            opts.append(
-                ScopeDropdownOption(
-                    id: rule.id,
-                    label: rule.name,
-                    shortMeta: meta,
-                    dotColor: dot,
-                    isAlert: sum.directCount > 0
-                )
-            )
+        for rule in appRules where rule.enabled {
+            listedIDs.insert(rule.id)
+            opts.append(makeScopeOption(id: rule.id, name: rule.name, palette: palette))
+        }
+
+        // Also surface any dynamic domain-matched apps (e.g., "domain:safari" or "domain:curl")
+        for f in flows where !listedIDs.contains(f.appRuleID) {
+            listedIDs.insert(f.appRuleID)
+            let label = f.appRuleID.hasPrefix("domain:") ? "\(f.processName)（域名命中）" : f.processName
+            opts.append(makeScopeOption(id: f.appRuleID, name: label, palette: palette))
         }
         return opts
+    }
+
+    private func makeScopeOption(id: String, name: String, palette: FlowTapPalette) -> ScopeDropdownOption {
+        let sum = summary(for: id)
+        let meta: String
+        let dot: Color
+        if sum.directCount > 0 {
+            meta = "\(sum.directCount) 直连"
+            dot = palette.red
+        } else if sum.uniqueExitCount > 1 {
+            let countries = Array(NSOrderedSet(array: sum.distribution.map(\.countryName))) as? [String] ?? []
+            meta = countries.prefix(2).joined(separator: " / ")
+            dot = palette.amber
+        } else if sum.totalFlows > 0 {
+            meta = "单一\(sum.heroCountryName)"
+            dot = palette.green
+        } else {
+            meta = "待捕获"
+            dot = palette.mutedText
+        }
+
+        return ScopeDropdownOption(
+            id: id,
+            label: name,
+            shortMeta: meta,
+            dotColor: dot,
+            isAlert: sum.directCount > 0
+        )
     }
 
     var currentSummary: ScopeExitSummary {
@@ -147,11 +274,66 @@ final class AppStore {
 
     func summary(for scopeID: String) -> ScopeExitSummary {
         let scoped = flowsForScope(scopeID)
-        let scopeTitle = scopeID == "all"
-            ? "全部监听目标"
-            : (appRules.first(where: { $0.id == scopeID })?.name ?? scopeID)
+        let scopeTitle: String = {
+            if scopeID == "all" { return "全部监听目标" }
+            if let r = appRules.first(where: { $0.id == scopeID }) { return r.name }
+            if let f = flows.first(where: { $0.appRuleID == scopeID }) { return "\(f.processName)（域名命中）" }
+            return scopeID
+        }()
 
+        // When live daemon is connected and we have probed exit IP even before first matched flow,
+        // prefer active System Proxy exit if enabled, otherwise TUN/system default exit (never idle proxy ports).
         guard !scoped.isEmpty else {
+            if let probe = liveStatus?.probe {
+                let candidate: (ProbeExitInfo, String)? = {
+                    if probe.systemProxyEnabled == true, !probe.proxyExit.ip.isEmpty {
+                        let node = probe.proxyExit.nodeName.isEmpty
+                            ? (probe.detectedProxy.isEmpty ? "本地代理" : "本地代理 · \(probe.detectedProxy)")
+                            : "Clash · \(probe.proxyExit.nodeName)"
+                        return (probe.proxyExit, node)
+                    }
+                    if let tun = probe.tunExit, !tun.ip.isEmpty {
+                        let node = tun.nodeName.isEmpty ? "系统默认出口" : "Clash · \(tun.nodeName)"
+                        return (tun, node)
+                    }
+                    if !probe.directExit.ip.isEmpty {
+                        return (probe.directExit, "本机直连")
+                    }
+                    if !probe.proxyExit.ip.isEmpty {
+                        let node = probe.proxyExit.nodeName.isEmpty ? "本地代理" : "Clash · \(probe.proxyExit.nodeName)"
+                        return (probe.proxyExit, node)
+                    }
+                    return nil
+                }()
+
+                if let (p, nodeStr) = candidate {
+                    let cc = p.countryCode.isEmpty ? "US" : p.countryCode
+                    let cn = CountryCatalog.chineseName(for: cc)
+                    let sub = [cn, p.city, p.asn].filter { !$0.isEmpty }.joined(separator: " · ")
+                    return ScopeExitSummary(
+                        scopeID: scopeID,
+                        scopeTitle: scopeTitle,
+                        heroIP: p.ip,
+                        heroCountryCode: cc,
+                        heroCountryName: cn,
+                        heroSubtitle: sub,
+                        heroPopSubtitle: "\(cn) · \(nodeStr)",
+                        heroTag: "实时探测",
+                        heroIsWarning: false,
+                        heroIsAlert: false,
+                        latencyMs: p.latencyMs,
+                        heroNode: nodeStr,
+                        consistencyPercent: 100,
+                        uniqueExitCount: 0,
+                        directCount: 0,
+                        totalFlows: 0,
+                        directLeakIP: nil,
+                        directLeakCountry: nil,
+                        distribution: []
+                    )
+                }
+            }
+
             return ScopeExitSummary(
                 scopeID: scopeID,
                 scopeTitle: scopeTitle,
@@ -178,7 +360,6 @@ final class AppStore {
         let total = scoped.count
         let grouped = Dictionary(grouping: scoped, by: { "\($0.exitIP)|\($0.pathKind == .direct ? "direct" : "proxy")" })
 
-        // Determine primary (most frequent) exit IP
         let sortedGroups = grouped.values.sorted { lhs, rhs in
             if lhs.count != rhs.count { return lhs.count > rhs.count }
             return (lhs.first?.timestamp ?? .distantPast) > (rhs.first?.timestamp ?? .distantPast)
@@ -193,7 +374,6 @@ final class AppStore {
         let directCount = directRecords.count
         let leakSample = directRecords.first
 
-        // Global reference country (for detecting cross-country split when viewing a specific app)
         let globalMainCC = flows.first(where: { $0.pathKind != .direct })?.exitCountryCode ?? primarySample.exitCountryCode
 
         let distribution: [ExitDistributionItem] = sortedGroups.map { group in
@@ -208,7 +388,7 @@ final class AppStore {
                 tag = "\(s.pathKind.label) · \(s.exitNode)"
             }
             return ExitDistributionItem(
-                id: "\(s.exitIP)-\(s.pathKind.rawValue)",
+                id: "\(s.exitIP)-\(s.pathKind == .direct ? "direct" : "proxy")",
                 ip: s.exitIP,
                 countryCode: s.exitCountryCode,
                 countryName: s.exitCountryName,
@@ -240,7 +420,10 @@ final class AppStore {
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
 
-        let popSub = "\(primarySample.exitCountryName) · \(primarySample.pathKind == .direct ? "直连" : "Clash \(primarySample.exitNode)")"
+        let nodeDisplay = primarySample.pathKind == .direct
+            ? "本机直连"
+            : (primarySample.exitNode.isEmpty ? primarySample.pathKind.label : primarySample.exitNode)
+        let popSub = "\(primarySample.exitCountryName) · \(nodeDisplay)"
 
         return ScopeExitSummary(
             scopeID: scopeID,
@@ -254,7 +437,7 @@ final class AppStore {
             heroIsWarning: heroIsWarning,
             heroIsAlert: heroIsAlert,
             latencyMs: primarySample.latencyMs,
-            heroNode: primarySample.pathKind == .direct ? "本机直连" : "Clash · \(primarySample.exitNode)",
+            heroNode: nodeDisplay,
             consistencyPercent: consistency,
             uniqueExitCount: distribution.count,
             directCount: directCount,
@@ -296,20 +479,168 @@ final class AppStore {
 
     // MARK: - Actions
 
+    func startDaemonPrivileged() {
+        guard !isStartingDaemon else { return }
+        isStartingDaemon = true
+        daemonErrorMessage = nil
+        Task {
+            let res = await DaemonLauncher.startPrivileged()
+            switch res {
+            case .success:
+                // Wait briefly for socket to appear; DaemonClient auto-connect loop will pick it up
+                try? await Task.sleep(for: .seconds(3))
+                if !self.daemonConnected {
+                    self.isStartingDaemon = false
+                }
+            case .failure(let err):
+                self.isStartingDaemon = false
+                self.daemonErrorMessage = err.localizedDescription
+            }
+        }
+    }
+
+    func stopDaemonPrivileged() {
+        Task {
+            _ = await DaemonLauncher.stopPrivileged()
+            self.daemonConnected = false
+            self.liveStatus = nil
+        }
+    }
+
     func triggerProbeRefresh() {
         guard !isProbing else { return }
         isProbing = true
         probeToast = "探测中…"
-        Task {
-            try? await Task.sleep(for: .milliseconds(420))
-            isProbing = false
-            probeToast = "已更新"
-            onMenuBarStateDidChange?()
-            try? await Task.sleep(for: .milliseconds(1200))
-            if !isProbing {
-                probeToast = nil
+        if daemonConnected {
+            daemonClient.send(IPCRequest(id: UUID().uuidString, method: "probe_now"))
+            Task {
+                try? await Task.sleep(for: .seconds(6))
+                if self.isProbing {
+                    self.isProbing = false
+                    self.probeToast = nil
+                }
+            }
+        } else {
+            Task {
+                try? await Task.sleep(for: .milliseconds(420))
+                isProbing = false
+                probeToast = "已更新"
+                onMenuBarStateDidChange?()
+                try? await Task.sleep(for: .milliseconds(1200))
+                if !isProbing { probeToast = nil }
             }
         }
+    }
+
+    func clearFlows() {
+        if daemonConnected {
+            daemonClient.send(IPCRequest(id: UUID().uuidString, method: "clear_flows"))
+        }
+        flows = []
+        selectedFlowID = nil
+        onMenuBarStateDidChange?()
+    }
+
+    private func pushRulesToDaemon() {
+        guard daemonConnected else { return }
+        daemonClient.send(IPCRequest(
+            id: UUID().uuidString,
+            method: "update_rules",
+            appRules: appRules,
+            domainRules: domainRules,
+            ignoredDomains: ignoredDomains
+        ))
+    }
+
+    func toggleAppScopeMode(_ id: String) {
+        if let idx = appRules.firstIndex(where: { $0.id == id }) {
+            let nextScoped = !appRules[idx].isDomainScoped
+            appRules[idx].onlyMatchedDomains = nextScoped
+            if !nextScoped && appRules[idx].matchKind == .domainOnly {
+                appRules[idx].matchKind = appRules[idx].pattern.hasPrefix("/") ? .bundlePath : .commandKeyword
+            }
+            pushRulesToDaemon()
+        }
+    }
+
+    func addIgnoredDomain(_ pattern: String) {
+        let cleaned = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleaned.isEmpty else { return }
+
+        let ruleID: String
+        if let existing = ignoredDomains.first(where: { $0.pattern == cleaned }) {
+            ruleID = existing.id
+        } else {
+            ruleID = UUID().uuidString.lowercased()
+            ignoredDomains.append(DomainRule(id: ruleID, pattern: cleaned, enabled: true))
+        }
+
+        // Capture pruned flows so 1-click Undo restores them immediately
+        let removed = flows.filter { Self.domainMatchesPattern($0.targetDomain, pattern: cleaned) }
+        flows.removeAll { Self.domainMatchesPattern($0.targetDomain, pattern: cleaned) }
+        if let sel = selectedFlowID, !flows.contains(where: { $0.id == sel }) {
+            selectedFlowID = flows.first?.id
+        }
+
+        recentIgnoreUndo = IgnoredUndoState(ruleID: ruleID, pattern: cleaned, removedFlows: removed)
+        undoDismissTask?.cancel()
+        undoDismissTask = Task {
+            try? await Task.sleep(for: .seconds(6))
+            if !Task.isCancelled && self.recentIgnoreUndo?.ruleID == ruleID {
+                self.recentIgnoreUndo = nil
+            }
+        }
+
+        onMenuBarStateDidChange?()
+        pushRulesToDaemon()
+    }
+
+    func undoRecentIgnore() {
+        guard let state = recentIgnoreUndo else { return }
+        undoDismissTask?.cancel()
+        recentIgnoreUndo = nil
+
+        ignoredDomains.removeAll { $0.id == state.ruleID || $0.pattern == state.pattern }
+        // Restore removed flows cleanly in timestamp-descending order
+        var merged = flows
+        let existingIDs = Set(merged.map(\.id))
+        for f in state.removedFlows where !existingIDs.contains(f.id) {
+            merged.append(f)
+        }
+        merged.sort { $0.timestamp > $1.timestamp }
+        flows = merged
+        if selectedFlowID == nil {
+            selectedFlowID = flows.first?.id
+        }
+
+        onMenuBarStateDidChange?()
+        pushRulesToDaemon()
+    }
+
+    func removeIgnoredDomain(_ id: String) {
+        if recentIgnoreUndo?.ruleID == id {
+            undoRecentIgnore()
+            return
+        }
+        ignoredDomains.removeAll { $0.id == id }
+        pushRulesToDaemon()
+    }
+
+    func clearAllIgnoredDomains() {
+        undoDismissTask?.cancel()
+        recentIgnoreUndo = nil
+        ignoredDomains.removeAll()
+        pushRulesToDaemon()
+    }
+
+    private static func domainMatchesPattern(_ domain: String, pattern: String) -> Bool {
+        let d = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if p.hasPrefix("*.") {
+            let suffix = String(p.dropFirst(2))
+            return d == suffix || d.hasSuffix("." + suffix)
+        }
+        return d == p
     }
 
     func toggleAppRule(_ id: String) {
@@ -318,6 +649,7 @@ final class AppStore {
             if !appRules[idx].enabled && selectedScopeID == id {
                 selectedScopeID = "all"
             }
+            pushRulesToDaemon()
         }
     }
 
@@ -335,6 +667,7 @@ final class AppStore {
             enabled: true
         )
         appRules.append(rule)
+        pushRulesToDaemon()
     }
 
     func removeAppRule(_ id: String) {
@@ -342,6 +675,7 @@ final class AppStore {
         if selectedScopeID == id {
             selectedScopeID = "all"
         }
+        pushRulesToDaemon()
     }
 
     func addDomainRule(_ pattern: String) {
@@ -349,10 +683,12 @@ final class AppStore {
         guard !cleaned.isEmpty else { return }
         if domainRules.contains(where: { $0.pattern == cleaned }) { return }
         domainRules.append(DomainRule(id: UUID().uuidString.lowercased(), pattern: cleaned, enabled: true))
+        pushRulesToDaemon()
     }
 
     func removeDomainRule(_ id: String) {
         domainRules.removeAll { $0.id == id }
+        pushRulesToDaemon()
     }
 
     func exportFilteredFlowsCSV() {
@@ -370,36 +706,14 @@ final class AppStore {
         try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
-    // MARK: - Realistic Preview Dataset (Matches v8 Prototype Exactly)
+    // MARK: - Default Preview Dataset (Shown only before live flowtapd connects)
 
     private func loadDefaultPreviewData() {
         appRules = [
-            MonitoredAppRule(
-                id: "claude-cli",
-                name: "Claude Code CLI",
-                matchKind: .commandKeyword,
-                pattern: "claude",
-                includeChildren: true,
-                enabled: true
-            ),
-            MonitoredAppRule(
-                id: "claude-app",
-                name: "Claude.app",
-                matchKind: .bundlePath,
-                pattern: "/Applications/Claude.app",
-                includeChildren: true,
-                enabled: true
-            ),
-            MonitoredAppRule(
-                id: "chrome",
-                name: "Chrome（域名命中）",
-                matchKind: .domainOnly,
-                pattern: "/Applications/Google Chrome.app",
-                includeChildren: false,
-                enabled: true
-            )
+            MonitoredAppRule(id: "claude-cli", name: "Claude Code CLI", matchKind: .commandKeyword, pattern: "claude", includeChildren: true, enabled: true),
+            MonitoredAppRule(id: "claude-app", name: "Claude.app", matchKind: .bundlePath, pattern: "/Applications/Claude.app", includeChildren: true, enabled: true),
+            MonitoredAppRule(id: "chrome", name: "Chrome（域名命中）", matchKind: .domainOnly, pattern: "/Applications/Google Chrome.app", includeChildren: false, enabled: true)
         ]
-
         domainRules = [
             DomainRule(id: "d1", pattern: "*.anthropic.com", enabled: true),
             DomainRule(id: "d2", pattern: "*.claude.ai", enabled: true),
@@ -411,7 +725,6 @@ final class AppStore {
         let now = Date()
         func ago(_ sec: TimeInterval) -> Date { now.addingTimeInterval(-sec) }
 
-        // 24 realistic records: 17 claude-cli (15 US + 2 CN direct), 5 claude-app (3 JP + 2 US), 2 chrome (2 US)
         var seeded: [FlowRecord] = [
             FlowRecord(id: "f1", timestamp: ago(8), appRuleID: "claude-cli", processName: "claude", pid: 48210, commandLine: "node ~/.local/share/claude-code/cli.js", targetDomain: "api.anthropic.com", targetIP: "160.79.104.10", targetPort: 443, exitIP: "104.28.214.89", exitCountryCode: "US", exitCity: "San Jose", exitASN: "AS209242", exitNode: "美国-01", latencyMs: 46, pathKind: .proxy, bytesTransferred: 145_408),
             FlowRecord(id: "f2", timestamp: ago(11), appRuleID: "claude-cli", processName: "claude", pid: 48210, commandLine: "node ~/.local/share/claude-code/cli.js", targetDomain: "statsig.anthropic.com", targetIP: "34.120.88.21", targetPort: 443, exitIP: "203.0.113.25", exitCountryCode: "CN", exitCity: "Beijing", exitASN: "AS64514", exitNode: "直连", latencyMs: 18, pathKind: .direct, bytesTransferred: 18_432),
@@ -426,7 +739,6 @@ final class AppStore {
             FlowRecord(id: "f11", timestamp: ago(89), appRuleID: "claude-app", processName: "Claude", pid: 31105, commandLine: "/Applications/Claude.app/Contents/MacOS/Claude", targetDomain: "api.anthropic.com", targetIP: "160.79.104.10", targetPort: 443, exitIP: "104.28.214.89", exitCountryCode: "US", exitCity: "San Jose", exitASN: "AS209242", exitNode: "美国-01", latencyMs: 46, pathKind: .proxy, bytesTransferred: 88_064)
         ]
 
-        // Additional claude-cli US proxy records to match exact 19 US / 3 JP / 2 CN (79% / 13% / 8%) ratios
         let extraDomains = ["api.anthropic.com", "api.anthropic.com", "platform.claude.com", "api.anthropic.com", "docs.anthropic.com"]
         for i in 0..<13 {
             let domain = extraDomains[i % extraDomains.count]

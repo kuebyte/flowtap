@@ -33,12 +33,12 @@ struct MenuBarPopoverView: View {
                             .foregroundStyle(palette.primaryText)
 
                         Circle()
-                            .fill(!store.isMonitoring ? palette.mutedText : (hasLeak ? palette.red : palette.green))
+                            .fill(!store.daemonConnected ? palette.mutedText : (!store.isMonitoring ? palette.mutedText : (hasLeak ? palette.red : palette.green)))
                             .frame(width: 6, height: 6)
 
-                        Text(!store.isMonitoring ? "已暂停" : (hasLeak ? "\(sum.directCount) 处直连" : "监听中"))
+                        Text(!store.daemonConnected ? "预览数据" : (!store.isMonitoring ? "已暂停" : (hasLeak ? "\(sum.directCount) 处直连" : "监听中")))
                             .font(.system(size: 12))
-                            .foregroundStyle(!store.isMonitoring ? palette.mutedText : (hasLeak ? palette.red : palette.mutedText))
+                            .foregroundStyle(!store.daemonConnected ? palette.mutedText : (!store.isMonitoring ? palette.mutedText : (hasLeak ? palette.red : palette.mutedText)))
                     }
                     Spacer()
                     FlowTapToggle(isOn: $store.isMonitoring, palette: palette)
@@ -226,6 +226,17 @@ struct MenuBarPopoverView: View {
                     Spacer()
 
                     HStack(spacing: 14) {
+                        if !store.daemonConnected {
+                            Button {
+                                store.startDaemonPrivileged()
+                            } label: {
+                                Text(store.isStartingDaemon ? "启动中…" : "启动引擎")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(palette.blue)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
                         Button {
                             onOpenWindow(.rules, nil)
                         } label: {

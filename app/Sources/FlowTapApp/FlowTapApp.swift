@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        store.shutdown()
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
         }

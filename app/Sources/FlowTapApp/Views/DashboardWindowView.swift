@@ -27,23 +27,76 @@ struct DashboardWindowView: View {
 
                 Spacer()
 
-                // Quiet Bottom Status + Quick Light/Dark Toggle
+                // Quiet Bottom Status + 1-Click Engine Control + Quick Light/Dark Toggle
                 VStack(alignment: .leading, spacing: 10) {
                     Rectangle()
                         .fill(palette.hairline)
                         .frame(height: 1)
 
+                    if let errMsg = store.daemonErrorMessage, !errMsg.isEmpty {
+                        Text(errMsg)
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.red)
+                            .lineLimit(3)
+                            .padding(.horizontal, 4)
+                    }
+
+                    if !store.daemonConnected || !DaemonLauncher.isLaunchDaemonInstalled {
+                        Button {
+                            store.startDaemonPrivileged()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(store.isStartingDaemon ? palette.amber : palette.blue)
+                                    .frame(width: 6, height: 6)
+                                Text(store.isStartingDaemon ? "正在授权安装…" : (store.daemonConnected ? "升级为自动常驻" : "启用自动抓包"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.primaryText)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(palette.subtleBg)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(palette.triggerBorder, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("仅授权一次安装 macOS 后台服务，之后开机自启且更新免密自动重载")
+                    }
+
                     HStack {
                         HStack(spacing: 7) {
                             Circle()
-                                .fill(!store.isMonitoring ? palette.mutedText : palette.green)
+                                .fill(!store.daemonConnected ? palette.mutedText : (!store.isMonitoring ? palette.mutedText : palette.green))
                                 .frame(width: 6, height: 6)
-                            Text(!store.isMonitoring ? "已暂停" : (store.daemonConnected ? "监听中" : "界面预览"))
+                            Text(!store.daemonConnected ? "预览数据" : (!store.isMonitoring ? "已暂停" : "实时监听"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(palette.mutedText)
                         }
 
                         Spacer()
+
+                        if store.daemonConnected {
+                            Button {
+                                store.stopDaemonPrivileged()
+                            } label: {
+                                Image(systemName: "stop.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(palette.mutedText)
+                                    .frame(width: 24, height: 24)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(palette.subtleBg)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help("停止后台抓包引擎 flowtapd")
+                        }
 
                         Button {
                             store.appearance = (effectiveScheme == .dark) ? .light : .dark

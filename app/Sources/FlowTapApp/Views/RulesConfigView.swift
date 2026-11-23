@@ -7,6 +7,8 @@ struct RulesConfigView: View {
     @State private var showAddAppSheet = false
     @State private var showAddDomainField = false
     @State private var newDomainInput = ""
+    @State private var showAddIgnoredField = false
+    @State private var newIgnoredInput = ""
 
     var body: some View {
         ScrollView {
@@ -45,6 +47,22 @@ struct RulesConfigView: View {
                                 }
 
                                 Spacer()
+
+                                Button {
+                                    store.toggleAppScopeMode(rule.id)
+                                } label: {
+                                    Text(rule.isDomainScoped ? "仅关联域名" : "全部流量")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(rule.isDomainScoped ? palette.blue : palette.mutedText)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .fill(rule.isDomainScoped ? palette.blue.opacity(0.12) : palette.subtleBg)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help("点击切换：仅记录命中监听域名的流量 / 记录该应用全部流量")
 
                                 Button {
                                     store.toggleAppRule(rule.id)
@@ -145,6 +163,94 @@ struct RulesConfigView: View {
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
                 }
 
+                // Section 2.5: Ignored Domains (Suppress non-AI noise & leak alerts)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("忽略名单")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(palette.primaryText)
+                        Text("不上报也不触发直连告警，随时可撤回")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.mutedText)
+                        Spacer()
+                        if !store.ignoredDomains.isEmpty {
+                            Button("全部恢复") {
+                                store.clearAllIgnoredDomains()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.mutedText)
+                        }
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                showAddIgnoredField.toggle()
+                            }
+                        } label: {
+                            Text(showAddIgnoredField ? "完成" : "+ 添加忽略")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(palette.blue)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        if showAddIgnoredField {
+                            HStack(spacing: 8) {
+                                TextField("输入要忽略的域名，如 statsig.anthropic.com 或 *.example.com", text: $newIgnoredInput)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(palette.primaryText)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.subtleBg))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.hairline, lineWidth: 1))
+                                    .onSubmit { commitIgnored() }
+
+                                Button("忽略") {
+                                    commitIgnored()
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(palette.blue)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(palette.blue.opacity(0.14)))
+                            }
+                        }
+
+                        if store.ignoredDomains.isEmpty {
+                            Text("暂无忽略域名（也可以在「实时流量」选中或右键某条记录一键忽略）")
+                                .font(.system(size: 12))
+                                .foregroundStyle(palette.mutedText)
+                        } else {
+                            FlowWrapLayout(horizontalSpacing: 14, verticalSpacing: 10) {
+                                ForEach(store.ignoredDomains) { rule in
+                                    HStack(spacing: 6) {
+                                        Text(rule.pattern)
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundStyle(palette.mutedText)
+                                        Button {
+                                            store.removeIgnoredDomain(rule.id)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 9, weight: .semibold))
+                                                .foregroundStyle(palette.mutedText)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.subtleBg))
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
+                }
+
                 // Section 3: Appearance & Menu Bar Preferences (Unified, Clean)
                 VStack(alignment: .leading, spacing: 10) {
                     Text("外观与状态栏")
@@ -190,6 +296,11 @@ struct RulesConfigView: View {
     private func commitDomain() {
         store.addDomainRule(newDomainInput)
         newDomainInput = ""
+    }
+
+    private func commitIgnored() {
+        store.addIgnoredDomain(newIgnoredInput)
+        newIgnoredInput = ""
     }
 
     @ViewBuilder

@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Shared Domain Models (Aligned 1-to-1 with future Go flowtapd IPC)
+// MARK: - Shared Domain Models (Aligned 1-to-1 with Go flowtapd IPC)
 
 enum RoutePathKind: String, Codable, Sendable {
     case proxy
@@ -76,7 +76,45 @@ struct MonitoredAppRule: Identifiable, Codable, Hashable, Sendable {
     var matchKind: AppMatchKind
     var pattern: String
     var includeChildren: Bool
+    var onlyMatchedDomains: Bool
     var enabled: Bool
+
+    init(
+        id: String,
+        name: String,
+        matchKind: AppMatchKind,
+        pattern: String,
+        includeChildren: Bool,
+        onlyMatchedDomains: Bool = false,
+        enabled: Bool
+    ) {
+        self.id = id
+        self.name = name
+        self.matchKind = matchKind
+        self.pattern = pattern
+        self.includeChildren = includeChildren
+        self.onlyMatchedDomains = onlyMatchedDomains
+        self.enabled = enabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, matchKind, pattern, includeChildren, onlyMatchedDomains, enabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        matchKind = try c.decode(AppMatchKind.self, forKey: .matchKind)
+        pattern = try c.decode(String.self, forKey: .pattern)
+        includeChildren = try c.decodeIfPresent(Bool.self, forKey: .includeChildren) ?? true
+        onlyMatchedDomains = try c.decodeIfPresent(Bool.self, forKey: .onlyMatchedDomains) ?? (matchKind == .domainOnly)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+    }
+
+    var isDomainScoped: Bool {
+        matchKind == .domainOnly || onlyMatchedDomains
+    }
 
     var subtitle: String {
         switch matchKind {
@@ -85,7 +123,7 @@ struct MonitoredAppRule: Identifiable, Codable, Hashable, Sendable {
         case .commandKeyword:
             return includeChildren ? "\(pattern) · 含子进程" : pattern
         case .domainOnly:
-            return "按域名规则捕获"
+            return pattern
         }
     }
 }
@@ -139,14 +177,86 @@ struct ScopeExitSummary: Equatable, Sendable {
     let distribution: [ExitDistributionItem]
 }
 
-// MARK: - NDJSON IPC Wire Protocol (Ready for Phase 1 Go flowtapd)
+// MARK: - NDJSON IPC Wire Protocol (Aligned 1-to-1 with Go core/internal/ipc)
+
+struct ProbeExitInfo: Codable, Equatable, Sendable {
+    let ip: String
+    let countryCode: String
+    let city: String
+    let asn: String
+    let nodeName: String
+    let latencyMs: Int
+    let probedAt: Date?
+    let error: String?
+}
+
+struct ProbeSnapshot: Codable, Equatable, Sendable {
+    let proxyExit: ProbeExitInfo
+    let tunExit: ProbeExitInfo?
+    let directExit: ProbeExitInfo
+    let detectedProxy: String
+    let systemProxyEnabled: Bool?
+    let clashApi: String
+    let clashActive: Bool
+}
+
+struct DaemonStatusPayload: Codable, Equatable, Sendable {
+    let monitoring: Bool
+    let geoipReady: Bool
+    let captureError: String?
+    let probe: ProbeSnapshot
+}
 
 struct IPCRequest: Codable, Sendable {
     let id: String
     let method: String
+    var enabled: Bool? = nil
+    var appRules: [MonitoredAppRule]? = nil
+    var domainRules: [DomainRule]? = nil
+    var ignoredDomains: [DomainRule]? = nil
 }
 
 struct IPCEvent: Codable, Sendable {
     let type: String
+    let id: String?
+    let ok: Bool?
+    let error: String?
+    let status: DaemonStatusPayload?
     let flow: FlowRecord?
+    let flows: [FlowRecord]?
+    let appRules: [MonitoredAppRule]?
+    let domainRules: [DomainRule]?
+    let ignoredDomains: [DomainRule]?
+}
+
+enum IPCJSONCodec {
+    static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { dec in
+            let container = try dec.singleValueContainer()
+            let str = try container.decode(String.self)
+            if let d = Self.fracFormatter.date(from: str) { return d }
+            if let d = Self.plainFormatter.date(from: str) { return d }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid RFC3339 date: \(str)")
+        }
+        return decoder
+    }
+
+    static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    private nonisolated(unsafe) static let fracFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private nonisolated(unsafe) static let plainFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
 }

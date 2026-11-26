@@ -62,8 +62,8 @@ type cachedClashEntry struct {
 }
 
 const (
-	defaultProbeOverallTimeout = 5 * time.Second
-	defaultEndpointTimeout     = 4 * time.Second
+	defaultProbeOverallTimeout = 10 * time.Second
+	defaultEndpointTimeout     = 3500 * time.Millisecond
 	clashDetectTimeout         = 500 * time.Millisecond
 	clashPollTimeout           = 1500 * time.Millisecond
 	defaultClashPollInterval   = 2 * time.Second
@@ -88,10 +88,11 @@ var (
 )
 
 type Manager struct {
-	mu             sync.RWMutex
-	localProxyAddr string
-	clashAPIAddr   string
-	clashSecret    string
+	mu               sync.RWMutex
+	localProxyAddr   string
+	clashAPIAddr     string
+	clashSecret      string
+	ignoredProxyPort uint16
 
 	observedProxy       string
 	observedProxyAt     time.Time
@@ -128,6 +129,14 @@ func NewManager(localProxyAddr, clashAPIAddr, clashSecret string) *Manager {
 		directTransportFn:   newDirectTransport,
 		clashPollInterval:   defaultClashPollInterval,
 	}
+}
+
+// SetIgnoredProxyPort prevents ProbeNow from treating FlowTap's own local Guard Gateway
+// port (when macOS System Proxy points to it) as an external system proxy.
+func (m *Manager) SetIgnoredProxyPort(port uint16) {
+	m.mu.Lock()
+	m.ignoredProxyPort = port
+	m.mu.Unlock()
 }
 
 func (m *Manager) UpdateSettings(localProxyAddr, clashAPIAddr, clashSecret string) {
@@ -204,6 +213,7 @@ func (m *Manager) ProbeNow(ctx context.Context) Snapshot {
 
 	m.mu.RLock()
 	cfgProxy := m.localProxyAddr
+	ignoredPort := m.ignoredProxyPort
 	observedProxy := ""
 	if m.observedProxy != "" && time.Since(m.observedProxyAt) <= observedProxyTTL {
 		observedProxy = m.observedProxy
@@ -246,6 +256,9 @@ func (m *Manager) ProbeNow(ctx context.Context) Snapshot {
 		sysProxy := ""
 		if detectSystemProxyFn != nil {
 			sysProxy = strings.TrimSpace(detectSystemProxyFn(probeCtx))
+		}
+		if ignoredPort > 0 && proxyAddrMatchesPort(sysProxy, ignoredPort) {
+			sysProxy = ""
 		}
 		systemProxyEnabled = sysProxy != ""
 
@@ -402,6 +415,26 @@ func (m *Manager) clashState() (string, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.snapshot.ClashAPI, m.snapshot.ClashActive
+}
+
+// ProbeProxyExit probes the real outbound IP/Country/City/ASN through a specific
+// upstream proxy address (http://, https://, socks5://, socks5h://, or bare host:port).
+func ProbeProxyExit(ctx context.Context, proxyAddr string) ExitInfo {
+	proxyAddr = strings.TrimSpace(proxyAddr)
+	if proxyAddr == "" {
+		return ExitInfo{ProbedAt: time.Now(), Error: "upstream proxy address is empty"}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, defaultProbeOverallTimeout)
+	defer cancel()
+
+	tr, err := newProxyOrSystemTransport(proxyAddr)
+	if err != nil {
+		return ExitInfo{ProbedAt: time.Now(), Error: err.Error()}
+	}
+	defer tr.CloseIdleConnections()
+
+	info, _ := probeEndpoints(probeCtx, tr, defaultEndpoints)
+	return info
 }
 
 func newProxyOrSystemTransport(proxyAddr string) (*http.Transport, error) {
@@ -945,6 +978,27 @@ func normalizeClashBaseURL(addr string) string {
 		addr = "http://" + addr
 	}
 	return strings.TrimRight(addr, "/")
+}
+
+func proxyAddrMatchesPort(raw string, port uint16) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || port == 0 {
+		return false
+	}
+	hp := raw
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		hp = u.Host
+	}
+	_, pStr, err := net.SplitHostPort(hp)
+	if err != nil {
+		return false
+	}
+	p, err := strconv.Atoi(pStr)
+	return err == nil && p == int(port)
 }
 
 func normalizeDomain(d string) string {

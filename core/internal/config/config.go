@@ -35,6 +35,25 @@ type DomainRule struct {
 	Enabled bool   `yaml:"enabled" json:"enabled"`
 }
 
+type AIProvider struct {
+	ID           string   `yaml:"id" json:"id"`
+	Name         string   `yaml:"name" json:"name"`
+	Domains      []string `yaml:"domains" json:"domains"`
+	Enabled      bool     `yaml:"enabled" json:"enabled"`
+	GuardEnabled bool     `yaml:"guard_enabled" json:"guardEnabled"`
+	UpstreamAddr string   `yaml:"upstream_addr,omitempty" json:"upstreamAddr,omitempty"`
+}
+
+type GuardConfig struct {
+	Enabled          bool     `yaml:"enabled" json:"enabled"`
+	ListenPort       int      `yaml:"listen_port" json:"listenPort"`
+	UpstreamAddr     string   `yaml:"upstream_addr" json:"upstreamAddr"`
+	AllowedCountries []string `yaml:"allowed_countries" json:"allowedCountries"`
+	FailClosed       bool     `yaml:"fail_closed" json:"failClosed"`
+	OnlyAllowedHosts bool     `yaml:"only_allowed_hosts" json:"onlyAllowedHosts"`
+	SystemProxy      bool     `yaml:"system_proxy" json:"systemProxy"`
+}
+
 type Config struct {
 	SocketPath           string       `yaml:"socket_path" json:"socketPath"`
 	GeoIPPath            string       `yaml:"geoip_path" json:"geoipPath"`
@@ -43,8 +62,10 @@ type Config struct {
 	ClashAPISecret       string       `yaml:"clash_api_secret" json:"clashApiSecret"`
 	InterfaceSpec        string       `yaml:"interface_spec" json:"interfaceSpec"`
 	ProbeIntervalSeconds int          `yaml:"probe_interval_seconds" json:"probeIntervalSeconds"`
-	AppRules             []AppRule    `yaml:"app_rules" json:"appRules"`
-	DomainRules          []DomainRule `yaml:"domain_rules" json:"domainRules"`
+	Guard                GuardConfig  `yaml:"guard" json:"guard"`
+	Providers            []AIProvider `yaml:"providers" json:"providers"`
+	AppRules             []AppRule    `yaml:"app_rules,omitempty" json:"appRules,omitempty"`
+	DomainRules          []DomainRule `yaml:"domain_rules,omitempty" json:"domainRules,omitempty"`
 	IgnoredDomains       []DomainRule `yaml:"ignored_domains" json:"ignoredDomains"`
 }
 
@@ -52,6 +73,7 @@ const (
 	defaultSocketPath           = "/var/run/flowtapd.sock"
 	defaultInterfaceSpec        = "auto"
 	defaultProbeIntervalSeconds = 30
+	DefaultGuardListenPort      = 18900
 )
 
 func configDir() string {
@@ -67,8 +89,34 @@ func DefaultConfigPath() string {
 	return filepath.Join(configDir(), "config.yaml")
 }
 
-// Default returns the default configuration preloaded with Claude Code CLI,
-// Claude.app, Chrome (domain-only), and Claude/Anthropic domains.
+// DefaultProviders returns the built-in AI vendor provider definitions.
+func DefaultProviders() []AIProvider {
+	return []AIProvider{
+		{
+			ID:           "claude",
+			Name:         "Claude",
+			Domains:      []string{"*.anthropic.com", "*.claude.ai", "*.claude.com", "*.claudeusercontent.com", "statsig.anthropic.com"},
+			Enabled:      true,
+			GuardEnabled: true,
+		},
+		{
+			ID:           "openai",
+			Name:         "OpenAI",
+			Domains:      []string{"*.openai.com", "*.chatgpt.com", "*.oaistatic.com", "*.oaiusercontent.com"},
+			Enabled:      true,
+			GuardEnabled: true,
+		},
+		{
+			ID:           "gemini",
+			Name:         "Gemini",
+			Domains:      []string{"*.gemini.google.com", "aistudio.google.com", "*.googleapis.com"},
+			Enabled:      true,
+			GuardEnabled: true,
+		},
+	}
+}
+
+// Default returns the default configuration centered around AI providers (Claude, OpenAI, Gemini).
 func Default() Config {
 	return Config{
 		SocketPath:           defaultSocketPath,
@@ -78,61 +126,16 @@ func Default() Config {
 		ClashAPISecret:       "",
 		InterfaceSpec:        defaultInterfaceSpec,
 		ProbeIntervalSeconds: defaultProbeIntervalSeconds,
-		AppRules: []AppRule{
-			{
-				ID:              "claude-cli",
-				Name:            "Claude Code CLI",
-				MatchKind:       MatchCommandKeyword,
-				Pattern:         "claude",
-				IncludeChildren: true,
-				Enabled:         true,
-			},
-			{
-				ID:              "claude-app",
-				Name:            "Claude.app",
-				MatchKind:       MatchBundlePath,
-				Pattern:         "/Applications/Claude.app",
-				IncludeChildren: true,
-				Enabled:         true,
-			},
-			{
-				ID:                 "chrome",
-				Name:               "Chrome（域名命中）",
-				MatchKind:          MatchDomainOnly,
-				Pattern:            "/Applications/Google Chrome.app",
-				IncludeChildren:    false,
-				OnlyMatchedDomains: true,
-				Enabled:            true,
-			},
-			{
-				ID:                 "antigravity",
-				Name:               "Antigravity",
-				MatchKind:          MatchBundlePath,
-				Pattern:            "/Applications/Antigravity.app",
-				IncludeChildren:    true,
-				OnlyMatchedDomains: true,
-				Enabled:            true,
-			},
-			{
-				ID:                 "codex",
-				Name:               "Codex",
-				MatchKind:          MatchCommandKeyword,
-				Pattern:            "codex",
-				IncludeChildren:    true,
-				OnlyMatchedDomains: false,
-				Enabled:            true,
-			},
+		Guard: GuardConfig{
+			Enabled:          false,
+			ListenPort:       DefaultGuardListenPort,
+			UpstreamAddr:     "",
+			AllowedCountries: []string{},
+			FailClosed:       true,
+			OnlyAllowedHosts: false,
+			SystemProxy:      false,
 		},
-		DomainRules: []DomainRule{
-			{ID: "d1", Pattern: "*.anthropic.com", Enabled: true},
-			{ID: "d2", Pattern: "*.claude.ai", Enabled: true},
-			{ID: "d3", Pattern: "*.claude.com", Enabled: true},
-			{ID: "d4", Pattern: "*.claudeusercontent.com", Enabled: true},
-			{ID: "d5", Pattern: "statsig.anthropic.com", Enabled: true},
-			{ID: "d6", Pattern: "*.googleapis.com", Enabled: true},
-			{ID: "d7", Pattern: "*.openai.com", Enabled: true},
-			{ID: "d8", Pattern: "*.chatgpt.com", Enabled: true},
-		},
+		Providers:      DefaultProviders(),
 		IgnoredDomains: []DomainRule{},
 	}
 }
@@ -155,10 +158,14 @@ func Load(path string) (Config, error) {
 	}
 
 	cfg := Default()
+	cfg.Providers = nil
 	if len(bytes.TrimSpace(data)) > 0 {
 		if err := yaml.Unmarshal(data, &cfg); err != nil {
 			return Config{}, fmt.Errorf("parse config %q: %w", path, err)
 		}
+	}
+	if cfg.Providers == nil {
+		cfg.Providers = DefaultProviders()
 	}
 
 	normalize(&cfg)
@@ -241,12 +248,71 @@ func normalize(cfg *Config) {
 	if cfg.ProbeIntervalSeconds <= 0 {
 		cfg.ProbeIntervalSeconds = defaultProbeIntervalSeconds
 	}
-	if cfg.AppRules == nil {
-		cfg.AppRules = []AppRule{}
+	NormalizeGuardConfig(&cfg.Guard)
+	cfg.Providers = NormalizeProviders(cfg.Providers)
+	if cfg.IgnoredDomains == nil {
+		cfg.IgnoredDomains = []DomainRule{}
 	}
-	if cfg.DomainRules == nil {
-		cfg.DomainRules = []DomainRule{}
+}
+
+// NormalizeProviders cleans IDs, names, domains, and upstream overrides.
+func NormalizeProviders(list []AIProvider) []AIProvider {
+	if list == nil {
+		return []AIProvider{}
 	}
+	out := make([]AIProvider, 0, len(list))
+	seenID := make(map[string]struct{}, len(list))
+	for _, p := range list {
+		p.ID = strings.TrimSpace(p.ID)
+		p.Name = strings.TrimSpace(p.Name)
+		p.UpstreamAddr = strings.TrimSpace(p.UpstreamAddr)
+		if p.ID == "" || p.Name == "" {
+			continue
+		}
+		if _, dup := seenID[p.ID]; dup {
+			continue
+		}
+		seenID[p.ID] = struct{}{}
+
+		seenDom := make(map[string]struct{}, len(p.Domains))
+		cleanDoms := make([]string, 0, len(p.Domains))
+		for _, d := range p.Domains {
+			nd := strings.TrimRight(strings.ToLower(strings.TrimSpace(d)), ".")
+			if nd == "" {
+				continue
+			}
+			if _, dup := seenDom[nd]; dup {
+				continue
+			}
+			seenDom[nd] = struct{}{}
+			cleanDoms = append(cleanDoms, nd)
+		}
+		p.Domains = cleanDoms
+		out = append(out, p)
+	}
+	return out
+}
+
+// NormalizeGuardConfig sanitizes listen port, upstream string, and allowed country codes.
+func NormalizeGuardConfig(g *GuardConfig) {
+	if g.ListenPort <= 0 || g.ListenPort > 65535 {
+		g.ListenPort = DefaultGuardListenPort
+	}
+	g.UpstreamAddr = strings.TrimSpace(g.UpstreamAddr)
+	seen := make(map[string]struct{}, len(g.AllowedCountries))
+	cleaned := make([]string, 0, len(g.AllowedCountries))
+	for _, raw := range g.AllowedCountries {
+		cc := strings.ToUpper(strings.TrimSpace(raw))
+		if len(cc) != 2 {
+			continue
+		}
+		if _, dup := seen[cc]; dup {
+			continue
+		}
+		seen[cc] = struct{}{}
+		cleaned = append(cleaned, cc)
+	}
+	g.AllowedCountries = cleaned
 }
 
 func expandHome(p string) string {

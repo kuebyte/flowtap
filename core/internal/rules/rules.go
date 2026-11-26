@@ -1,7 +1,7 @@
 package rules
 
 import (
-	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -24,126 +24,114 @@ type ProcessMeta struct {
 }
 
 type MatchResult struct {
-	Matched   bool
-	AppRuleID string // matched rule ID, or "domain:<lowerProcName>" for domain-only hit on an unconfigured app
-	Reason    string // "app:bundlePath" | "app:commandKeyword" | "app:ancestor" | "domain:<pattern>"
+	Matched    bool
+	AppRuleID  string // AI Provider ID (e.g. "claude", "openai", "gemini")
+	ProviderID string // Alias of AppRuleID for clarity
+	Reason     string // "provider:<id>:<pattern>"
 }
 
-type compiledAppRule struct {
-	rule       config.AppRule
-	patternLow string
-	bundleBase string // lowercase bundle name without ".app", when pattern is a path
-}
-
-type compiledDomainRule struct {
-	rule     config.DomainRule
+type compiledProviderDomain struct {
+	provider config.AIProvider
 	pattern  string // normalized lowercase without trailing dot
 	wildcard bool
-	suffix   string // for wildcard "*.example.com", suffix is "example.com"
+	suffix   string
+}
+
+type compiledIgnoredDomain struct {
+	pattern  string
+	wildcard bool
+	suffix   string
 }
 
 type Engine struct {
 	mu             sync.RWMutex
-	appRules       []config.AppRule
-	domainRules    []config.DomainRule
+	providers      []config.AIProvider
 	ignoredDomains []config.DomainRule
 
-	bundleRules     []compiledAppRule
-	keywordRules    []compiledAppRule
-	domainOnlyRules []compiledAppRule
-	exactDomains    []compiledDomainRule
-	wildcardDomains []compiledDomainRule
-	exactIgnored    []compiledDomainRule
-	wildcardIgnored []compiledDomainRule
+	exactDomains    []compiledProviderDomain
+	wildcardDomains []compiledProviderDomain // sorted longest suffix first
+	exactIgnored    []compiledIgnoredDomain
+	wildcardIgnored []compiledIgnoredDomain
 }
 
-func NewEngine(appRules []config.AppRule, domainRules []config.DomainRule) *Engine {
-	return NewEngineWithIgnored(appRules, domainRules, nil)
-}
-
-func NewEngineWithIgnored(appRules []config.AppRule, domainRules []config.DomainRule, ignoredDomains []config.DomainRule) *Engine {
+func NewProviderEngine(providers []config.AIProvider, ignoredDomains []config.DomainRule) *Engine {
 	e := &Engine{}
-	e.UpdateAll(appRules, domainRules, ignoredDomains)
+	e.UpdateProviders(providers, ignoredDomains)
 	return e
 }
 
-func (e *Engine) Update(appRules []config.AppRule, domainRules []config.DomainRule) {
-	e.mu.RLock()
-	curIgnored := make([]config.DomainRule, len(e.ignoredDomains))
-	copy(curIgnored, e.ignoredDomains)
-	e.mu.RUnlock()
-	e.UpdateAll(appRules, domainRules, curIgnored)
+// NewEngine builds an Engine from AI providers or (for legacy callers/tests) converts domain rules into a default provider.
+func NewEngine(appRules []config.AppRule, domainRules []config.DomainRule) *Engine {
+	if len(domainRules) > 0 {
+		doms := make([]string, 0, len(domainRules))
+		for _, d := range domainRules {
+			if d.Enabled {
+				doms = append(doms, d.Pattern)
+			}
+		}
+		return NewProviderEngine([]config.AIProvider{{
+			ID:           "default",
+			Name:         "Default",
+			Domains:      doms,
+			Enabled:      true,
+			GuardEnabled: true,
+		}}, nil)
+	}
+	return NewProviderEngine(config.DefaultProviders(), nil)
 }
 
-func (e *Engine) UpdateAll(appRules []config.AppRule, domainRules []config.DomainRule, ignoredDomains []config.DomainRule) {
-	appCopy := make([]config.AppRule, len(appRules))
-	copy(appCopy, appRules)
-
-	domCopy := make([]config.DomainRule, len(domainRules))
-	copy(domCopy, domainRules)
-
+func (e *Engine) UpdateProviders(providers []config.AIProvider, ignoredDomains []config.DomainRule) {
+	provCopy := config.NormalizeProviders(providers)
 	ignCopy := make([]config.DomainRule, len(ignoredDomains))
 	copy(ignCopy, ignoredDomains)
 
-	var bundleRules, keywordRules, domainOnlyRules []compiledAppRule
-	for _, r := range appCopy {
-		if !r.Enabled {
+	var exact, wildcard []compiledProviderDomain
+	for _, p := range provCopy {
+		if !p.Enabled {
 			continue
 		}
-		pat := strings.TrimSpace(r.Pattern)
-		if pat == "" {
-			continue
-		}
-		if r.MatchKind == config.MatchDomainOnly || r.OnlyMatchedDomains {
-			patLow := strings.ToLower(pat)
-			var base string
-			if strings.HasPrefix(patLow, "/") {
-				patLow = normalizePathPrefix(pat)
-				base = strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimRight(pat, "/"))), ".app")
-			}
-			domainOnlyRules = append(domainOnlyRules, compiledAppRule{
-				rule:       r,
-				patternLow: patLow,
-				bundleBase: base,
-			})
-			continue
-		}
-		switch r.MatchKind {
-		case config.MatchBundlePath:
-			patLow := normalizePathPrefix(pat)
-			if patLow == "" {
+		for _, raw := range p.Domains {
+			norm := normalizeDomain(raw)
+			if norm == "" {
 				continue
 			}
-			bundleRules = append(bundleRules, compiledAppRule{
-				rule:       r,
-				patternLow: patLow,
-			})
-		case config.MatchCommandKeyword:
-			keywordRules = append(keywordRules, compiledAppRule{
-				rule:       r,
-				patternLow: strings.ToLower(pat),
-			})
+			if strings.HasPrefix(norm, "*.") {
+				suffix := strings.TrimPrefix(norm, "*.")
+				if suffix == "" {
+					continue
+				}
+				wildcard = append(wildcard, compiledProviderDomain{
+					provider: p,
+					pattern:  norm,
+					wildcard: true,
+					suffix:   suffix,
+				})
+			} else {
+				exact = append(exact, compiledProviderDomain{
+					provider: p,
+					pattern:  norm,
+				})
+			}
 		}
 	}
+	// Prefer more specific wildcards (e.g. *.gemini.google.com before *.google.com).
+	sort.SliceStable(wildcard, func(i, j int) bool {
+		return len(wildcard[i].suffix) > len(wildcard[j].suffix)
+	})
 
-	exactDomains, wildcardDomains := compileDomainRules(domCopy)
-	exactIgnored, wildcardIgnored := compileDomainRules(ignCopy)
+	exactIgn, wildcardIgn := compileIgnored(ignCopy)
 
 	e.mu.Lock()
-	e.appRules = appCopy
-	e.domainRules = domCopy
+	e.providers = provCopy
 	e.ignoredDomains = ignCopy
-	e.bundleRules = bundleRules
-	e.keywordRules = keywordRules
-	e.domainOnlyRules = domainOnlyRules
-	e.exactDomains = exactDomains
-	e.wildcardDomains = wildcardDomains
-	e.exactIgnored = exactIgnored
-	e.wildcardIgnored = wildcardIgnored
+	e.exactDomains = exact
+	e.wildcardDomains = wildcard
+	e.exactIgnored = exactIgn
+	e.wildcardIgnored = wildcardIgn
 	e.mu.Unlock()
 }
 
-func compileDomainRules(list []config.DomainRule) (exact []compiledDomainRule, wildcard []compiledDomainRule) {
+func compileIgnored(list []config.DomainRule) (exact []compiledIgnoredDomain, wildcard []compiledIgnoredDomain) {
 	for _, dr := range list {
 		if !dr.Enabled {
 			continue
@@ -157,41 +145,27 @@ func compileDomainRules(list []config.DomainRule) (exact []compiledDomainRule, w
 			if suffix == "" {
 				continue
 			}
-			wildcard = append(wildcard, compiledDomainRule{
-				rule:     dr,
-				pattern:  norm,
-				wildcard: true,
-				suffix:   suffix,
-			})
+			wildcard = append(wildcard, compiledIgnoredDomain{pattern: norm, wildcard: true, suffix: suffix})
 		} else {
-			exact = append(exact, compiledDomainRule{
-				rule:    dr,
-				pattern: norm,
-			})
+			exact = append(exact, compiledIgnoredDomain{pattern: norm})
 		}
 	}
 	return exact, wildcard
 }
 
-func (e *Engine) Snapshot() ([]config.AppRule, []config.DomainRule) {
-	apps, doms, _ := e.SnapshotAll()
-	return apps, doms
-}
-
-func (e *Engine) SnapshotAll() ([]config.AppRule, []config.DomainRule, []config.DomainRule) {
+func (e *Engine) SnapshotProviders() ([]config.AIProvider, []config.DomainRule) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	apps := make([]config.AppRule, len(e.appRules))
-	copy(apps, e.appRules)
-
-	doms := make([]config.DomainRule, len(e.domainRules))
-	copy(doms, e.domainRules)
-
+	provs := make([]config.AIProvider, len(e.providers))
+	for i, p := range e.providers {
+		cp := p
+		cp.Domains = append([]string(nil), p.Domains...)
+		provs[i] = cp
+	}
 	ign := make([]config.DomainRule, len(e.ignoredDomains))
 	copy(ign, e.ignoredDomains)
-
-	return apps, doms, ign
+	return provs, ign
 }
 
 func (e *Engine) IsIgnoredDomain(domain string) bool {
@@ -201,20 +175,65 @@ func (e *Engine) IsIgnoredDomain(domain string) bool {
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return matchCompiledDomain(norm, e.exactIgnored, e.wildcardIgnored) != nil
+	return matchIgnored(norm, e.exactIgnored, e.wildcardIgnored)
 }
 
 func (e *Engine) MatchesMonitoredDomain(domain string) bool {
+	_, ok := e.MatchProvider(domain)
+	return ok
+}
+
+// MatchProvider finds the enabled AIProvider responsible for domain (ignoring process identity).
+func (e *Engine) MatchProvider(domain string) (config.AIProvider, bool) {
 	norm := normalizeDomain(domain)
 	if norm == "" {
-		return false
+		return config.AIProvider{}, false
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return matchCompiledDomain(norm, e.exactDomains, e.wildcardDomains) != nil
+	if hit := matchCompiledProvider(norm, e.exactDomains, e.wildcardDomains); hit != nil {
+		return hit.provider, true
+	}
+	return config.AIProvider{}, false
 }
 
-func matchCompiledDomain(normDom string, exact, wildcard []compiledDomainRule) *compiledDomainRule {
+// MatchGuardProvider returns the AIProvider if domain matches an enabled provider with GuardEnabled=true.
+func (e *Engine) MatchGuardProvider(domain string) (config.AIProvider, bool) {
+	p, ok := e.MatchProvider(domain)
+	if !ok || !p.GuardEnabled {
+		return config.AIProvider{}, false
+	}
+	return p, true
+}
+
+// Match classifies a network connection by AI Provider domain regardless of client process
+// (pi, codex, claude, Chrome, Antigravity, Python, curl, etc.).
+func (e *Engine) Match(_ ProcessMeta, domain string) MatchResult {
+	norm := normalizeDomain(domain)
+	if norm == "" {
+		return MatchResult{}
+	}
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if matchIgnored(norm, e.exactIgnored, e.wildcardIgnored) {
+		return MatchResult{}
+	}
+
+	hit := matchCompiledProvider(norm, e.exactDomains, e.wildcardDomains)
+	if hit == nil {
+		return MatchResult{}
+	}
+	return MatchResult{
+		Matched:    true,
+		AppRuleID:  hit.provider.ID,
+		ProviderID: hit.provider.ID,
+		Reason:     "provider:" + hit.provider.ID + ":" + hit.pattern,
+	}
+}
+
+func matchCompiledProvider(normDom string, exact, wildcard []compiledProviderDomain) *compiledProviderDomain {
 	for i := range exact {
 		if normDom == exact[i].pattern {
 			return &exact[i]
@@ -229,168 +248,19 @@ func matchCompiledDomain(normDom string, exact, wildcard []compiledDomainRule) *
 	return nil
 }
 
-func (e *Engine) Match(proc ProcessMeta, domain string) MatchResult {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-
-	// 0. Global IgnoredDomains always suppress reporting & leak alerts first.
-	normDom := normalizeDomain(domain)
-	if normDom != "" && matchCompiledDomain(normDom, e.exactIgnored, e.wildcardIgnored) != nil {
-		return MatchResult{}
-	}
-
-	procPathLow := strings.ToLower(strings.TrimSpace(proc.Path))
-	procNameLow := strings.ToLower(strings.TrimSpace(proc.Name))
-	procCmdLow := strings.ToLower(proc.CommandLine)
-
-	// 1. Direct MatchBundlePath (most specific)
-	if procPathLow != "" {
-		for _, cr := range e.bundleRules {
-			if strings.HasPrefix(procPathLow, cr.patternLow) {
-				return MatchResult{
-					Matched:   true,
-					AppRuleID: cr.rule.ID,
-					Reason:    "app:bundlePath",
-				}
-			}
-		}
-	}
-
-	// 2. Direct MatchCommandKeyword
-	for _, cr := range e.keywordRules {
-		if matchesKeyword(procNameLow, procPathLow, procCmdLow, cr.patternLow) {
-			return MatchResult{
-				Matched:   true,
-				AppRuleID: cr.rule.ID,
-				Reason:    "app:commandKeyword",
-			}
-		}
-	}
-
-	// 3. Ancestor MatchBundlePath (when IncludeChildren is true)
-	if len(proc.Ancestors) > 0 {
-		for _, cr := range e.bundleRules {
-			if !cr.rule.IncludeChildren {
-				continue
-			}
-			for _, anc := range proc.Ancestors {
-				ancPathLow := strings.ToLower(strings.TrimSpace(anc.Path))
-				if ancPathLow != "" && strings.HasPrefix(ancPathLow, cr.patternLow) {
-					return MatchResult{
-						Matched:   true,
-						AppRuleID: cr.rule.ID,
-						Reason:    "app:ancestor",
-					}
-				}
-			}
-		}
-
-		// 4. Ancestor MatchCommandKeyword (when IncludeChildren is true)
-		for _, cr := range e.keywordRules {
-			if !cr.rule.IncludeChildren {
-				continue
-			}
-			for _, anc := range proc.Ancestors {
-				if matchesKeyword(
-					strings.ToLower(strings.TrimSpace(anc.Name)),
-					strings.ToLower(strings.TrimSpace(anc.Path)),
-					strings.ToLower(anc.CommandLine),
-					cr.patternLow,
-				) {
-					return MatchResult{
-						Matched:   true,
-						AppRuleID: cr.rule.ID,
-						Reason:    "app:ancestor",
-					}
-				}
-			}
-		}
-	}
-
-	// 5. DomainRules (also serves all apps with OnlyMatchedDomains=true / MatchDomainOnly)
-	if normDom == "" {
-		return MatchResult{}
-	}
-
-	matchedDomain := matchCompiledDomain(normDom, e.exactDomains, e.wildcardDomains)
-	if matchedDomain == nil {
-		return MatchResult{}
-	}
-
-	// Domain matched: check enabled domain-scoped app rules first.
-	for _, cr := range e.domainOnlyRules {
-		if matchesDomainOnlyRule(proc, procNameLow, procPathLow, procCmdLow, cr) {
-			return MatchResult{
-				Matched:   true,
-				AppRuleID: cr.rule.ID,
-				Reason:    "domain:" + matchedDomain.rule.Pattern,
-			}
-		}
-	}
-
-	fallbackName := procNameLow
-	if fallbackName == "" {
-		fallbackName = "unknown"
-	}
-	return MatchResult{
-		Matched:   true,
-		AppRuleID: "domain:" + fallbackName,
-		Reason:    "domain:" + matchedDomain.rule.Pattern,
-	}
-}
-
-func matchesKeyword(nameLow, pathLow, cmdLow, kwLow string) bool {
-	return strings.Contains(nameLow, kwLow) ||
-		strings.Contains(pathLow, kwLow) ||
-		strings.Contains(cmdLow, kwLow)
-}
-
-func matchesDomainOnlyRule(proc ProcessMeta, procNameLow, procPathLow, procCmdLow string, cr compiledAppRule) bool {
-	if strings.HasPrefix(cr.patternLow, "/") {
-		if procPathLow != "" && strings.HasPrefix(procPathLow, cr.patternLow) {
+func matchIgnored(normDom string, exact, wildcard []compiledIgnoredDomain) bool {
+	for i := range exact {
+		if normDom == exact[i].pattern {
 			return true
 		}
-		if procPathLow == "" && procNameLow != "" && cr.bundleBase != "" && procNameLow == cr.bundleBase {
+	}
+	for i := range wildcard {
+		dr := &wildcard[i]
+		if normDom == dr.suffix || strings.HasSuffix(normDom, "."+dr.suffix) {
 			return true
-		}
-		if cr.rule.IncludeChildren {
-			for _, anc := range proc.Ancestors {
-				ancPathLow := strings.ToLower(strings.TrimSpace(anc.Path))
-				if ancPathLow != "" && strings.HasPrefix(ancPathLow, cr.patternLow) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-
-	if matchesKeyword(procNameLow, procPathLow, procCmdLow, cr.patternLow) {
-		return true
-	}
-	if cr.rule.IncludeChildren {
-		for _, anc := range proc.Ancestors {
-			if matchesKeyword(
-				strings.ToLower(anc.Name),
-				strings.ToLower(anc.Path),
-				strings.ToLower(anc.CommandLine),
-				cr.patternLow,
-			) {
-				return true
-			}
 		}
 	}
 	return false
-}
-
-func normalizePathPrefix(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return ""
-	}
-	if p != "/" {
-		p = strings.TrimRight(p, "/")
-	}
-	return strings.ToLower(p)
 }
 
 func normalizeDomain(d string) string {

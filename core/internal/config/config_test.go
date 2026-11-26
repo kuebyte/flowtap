@@ -15,7 +15,7 @@ func TestDefaultConfigPath(t *testing.T) {
 	}
 }
 
-func TestDefaultPreloadedRules(t *testing.T) {
+func TestDefaultPreloadedProviders(t *testing.T) {
 	cfg := Default()
 	if cfg.SocketPath == "" {
 		t.Fatal("expected non-empty SocketPath")
@@ -27,35 +27,14 @@ func TestDefaultPreloadedRules(t *testing.T) {
 		t.Fatalf("expected positive ProbeIntervalSeconds, got %d", cfg.ProbeIntervalSeconds)
 	}
 
-	var hasClaudeCLI, hasClaudeApp bool
-	for _, r := range cfg.AppRules {
-		if r.ID == "claude-cli" && r.MatchKind == MatchCommandKeyword && r.Enabled {
-			hasClaudeCLI = true
-		}
-		if r.ID == "claude-app" && r.MatchKind == MatchBundlePath && r.Enabled {
-			hasClaudeApp = true
-		}
+	byID := make(map[string]AIProvider, len(cfg.Providers))
+	for _, p := range cfg.Providers {
+		byID[p.ID] = p
 	}
-	if !hasClaudeCLI || !hasClaudeApp {
-		t.Fatalf("expected claude-cli and claude-app rules in Default(), got %+v", cfg.AppRules)
-	}
-
-	wantDomains := []string{
-		"*.anthropic.com",
-		"*.claude.ai",
-		"*.claude.com",
-		"*.claudeusercontent.com",
-		"statsig.anthropic.com",
-	}
-	gotDomains := make(map[string]bool, len(cfg.DomainRules))
-	for _, d := range cfg.DomainRules {
-		if d.Enabled {
-			gotDomains[d.Pattern] = true
-		}
-	}
-	for _, wd := range wantDomains {
-		if !gotDomains[wd] {
-			t.Errorf("missing default domain rule %q", wd)
+	for _, wantID := range []string{"claude", "openai", "gemini"} {
+		p, ok := byID[wantID]
+		if !ok || !p.Enabled || !p.GuardEnabled || len(p.Domains) == 0 {
+			t.Fatalf("expected enabled built-in provider %q with domains, got %+v", wantID, p)
 		}
 	}
 }
@@ -84,20 +63,19 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	want.ClashAPISecret = "super-secret"
 	want.InterfaceSpec = "en0,utun4"
 	want.ProbeIntervalSeconds = 15
-	want.AppRules = append(want.AppRules, AppRule{
-		ID:              "cursor",
-		Name:            "Cursor",
-		MatchKind:       MatchBundlePath,
-		Pattern:         "/Applications/Cursor.app",
-		IncludeChildren: true,
-		Enabled:         false,
+	want.Providers = append(want.Providers, AIProvider{
+		ID:           "grok",
+		Name:         "xAI Grok",
+		Domains:      []string{"*.x.ai", "*.grok.com"},
+		Enabled:      true,
+		GuardEnabled: true,
+		UpstreamAddr: "127.0.0.1:17891",
 	})
 
 	if err := Save(path, want); err != nil {
 		t.Fatalf("Save failed: %v", err)
 	}
 
-	// Ensure no leftover temp files in directory.
 	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil {
 		t.Fatalf("ReadDir failed: %v", err)
@@ -115,28 +93,23 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	}
 }
 
-func TestLoadPartialYAMLAndExampleFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "partial.yaml")
-	content := "local_proxy_addr: 127.0.0.1:7897\nprobe_interval_seconds: 45\napp_rules: []\n"
+func TestLoadLegacyYAMLAndExampleFile(t *testing.T) {
+	// Legacy config without `providers:` should seamlessly inherit DefaultProviders().
+	path := filepath.Join(t.TempDir(), "legacy.yaml")
+	content := "local_proxy_addr: 127.0.0.1:7897\nprobe_interval_seconds: 45\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
 	cfg, err := Load(path)
 	if err != nil {
-		t.Fatalf("Load partial failed: %v", err)
+		t.Fatalf("Load legacy failed: %v", err)
 	}
-	if cfg.LocalProxyAddr != "127.0.0.1:7897" {
-		t.Errorf("got LocalProxyAddr=%q, want 127.0.0.1:7897", cfg.LocalProxyAddr)
+	if cfg.LocalProxyAddr != "127.0.0.1:7897" || cfg.ProbeIntervalSeconds != 45 {
+		t.Fatalf("unexpected legacy fields: %+v", cfg)
 	}
-	if cfg.ProbeIntervalSeconds != 45 {
-		t.Errorf("got ProbeIntervalSeconds=%d, want 45", cfg.ProbeIntervalSeconds)
-	}
-	if len(cfg.AppRules) != 0 {
-		t.Errorf("expected explicit empty app_rules, got %+v", cfg.AppRules)
-	}
-	if len(cfg.DomainRules) == 0 {
-		t.Errorf("expected omitted domain_rules to inherit defaults")
+	if len(cfg.Providers) != 3 {
+		t.Fatalf("expected legacy config to inherit 3 default AI providers, got %d", len(cfg.Providers))
 	}
 
 	// Verify configs/config.example.yaml parses cleanly and matches Default().
@@ -157,5 +130,33 @@ func TestLoadInvalidYAML(t *testing.T) {
 	}
 	if _, err := Load(path); err == nil {
 		t.Fatal("expected error for invalid YAML")
+	}
+}
+
+func TestGuardConfigNormalizationAndRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "guard.yaml")
+	cfg := Default()
+	cfg.Guard = GuardConfig{
+		Enabled:          true,
+		ListenPort:       18901,
+		UpstreamAddr:     "  127.0.0.1:17890  ",
+		AllowedCountries: []string{" us ", "JP", "us", "invalid"},
+		FailClosed:       true,
+		OnlyAllowedHosts: true,
+		SystemProxy:      true,
+	}
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !loaded.Guard.Enabled || !loaded.Guard.SystemProxy || loaded.Guard.ListenPort != 18901 || loaded.Guard.UpstreamAddr != "127.0.0.1:17890" {
+		t.Fatalf("unexpected loaded GuardConfig: %+v", loaded.Guard)
+	}
+	wantCC := []string{"US", "JP"}
+	if !reflect.DeepEqual(loaded.Guard.AllowedCountries, wantCC) {
+		t.Fatalf("AllowedCountries = %v, want %v", loaded.Guard.AllowedCountries, wantCC)
 	}
 }

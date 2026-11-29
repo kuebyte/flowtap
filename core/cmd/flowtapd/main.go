@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/kouxh/flowtap/core/internal/capture"
 	"github.com/kouxh/flowtap/core/internal/config"
 	"github.com/kouxh/flowtap/core/internal/geoip"
+	"github.com/kouxh/flowtap/core/internal/guard"
 	"github.com/kouxh/flowtap/core/internal/ipc"
 	"github.com/kouxh/flowtap/core/internal/probe"
 	"github.com/kouxh/flowtap/core/internal/proc"
@@ -25,9 +27,15 @@ import (
 	"github.com/kouxh/flowtap/core/internal/sniffer"
 )
 
-const version = "0.1.0-phase1"
+const version = "0.2.0-phase2"
 
 func main() {
+	// Support invoking via symlink `flowtap-lock <cmd> [args...]` directly!
+	if filepath.Base(os.Args[0]) == "flowtap-lock" {
+		runLock(os.Args[1:])
+		return
+	}
+
 	log.SetFlags(log.Ltime | log.Lmsgprefix)
 	log.SetPrefix("[flowtapd] ")
 
@@ -39,6 +47,8 @@ func main() {
 	switch os.Args[1] {
 	case "run":
 		runDaemon(os.Args[2:])
+	case "lock":
+		runLock(os.Args[2:])
 	case "probe":
 		runProbe(os.Args[2:])
 	case "geoip-update":
@@ -46,7 +56,7 @@ func main() {
 	case "version", "-v", "--version":
 		fmt.Println("flowtapd", version)
 	default:
-		fmt.Fprintf(os.Stderr, "Usage: flowtapd <run|probe|geoip-update|version> [flags]\n")
+		fmt.Fprintf(os.Stderr, "Usage: flowtapd <run|lock|probe|geoip-update|version> [flags]\n")
 		os.Exit(2)
 	}
 }
@@ -58,6 +68,7 @@ type daemonApp struct {
 	auditEngine  *audit.Engine
 	rulesEngine  *rules.Engine
 	probeMgr     *probe.Manager
+	guardGateway *guard.Gateway
 	geoDB        *geoip.DB
 	cancelFn     context.CancelFunc
 	captureErrMu sync.RWMutex
@@ -75,17 +86,23 @@ func (d *daemonApp) statusPayload() ipc.StatusPayload {
 	capErr := d.captureErr
 	d.captureErrMu.RUnlock()
 
+	var guardSt guard.Status
+	if d.guardGateway != nil {
+		guardSt = d.guardGateway.Status()
+	}
+
 	return ipc.StatusPayload{
 		Monitoring:   d.auditEngine.IsMonitoring(),
 		GeoIPReady:   d.geoDB != nil && d.geoDB.HasDatabase(),
 		CaptureError: capErr,
 		Probe:        d.probeMgr.Snapshot(),
+		Guard:        guardSt,
 	}
 }
 
-func (d *daemonApp) Snapshot() (ipc.StatusPayload, []audit.FlowRecord, []config.AppRule, []config.DomainRule, []config.DomainRule) {
-	apps, domains, ignored := d.rulesEngine.SnapshotAll()
-	return d.statusPayload(), d.auditEngine.SnapshotFlows(), apps, domains, ignored
+func (d *daemonApp) Snapshot() (ipc.StatusPayload, []audit.FlowRecord, []config.AIProvider, []config.DomainRule) {
+	providers, ignored := d.rulesEngine.SnapshotProviders()
+	return d.statusPayload(), d.auditEngine.SnapshotFlows(), providers, ignored
 }
 
 func (d *daemonApp) SetMonitoring(enabled bool) {
@@ -98,11 +115,14 @@ func (d *daemonApp) ProbeNow(ctx context.Context) ipc.StatusPayload {
 	return d.statusPayload()
 }
 
-func (d *daemonApp) UpdateRules(appRules []config.AppRule, domainRules []config.DomainRule, ignoredDomains []config.DomainRule) error {
-	d.auditEngine.UpdateRules(appRules, domainRules, ignoredDomains)
+func (d *daemonApp) UpdateProviders(providers []config.AIProvider, ignoredDomains []config.DomainRule) error {
+	cleanProvs := config.NormalizeProviders(providers)
+	d.auditEngine.UpdateProviders(cleanProvs, ignoredDomains)
+	if d.guardGateway != nil {
+		d.guardGateway.NotifyProvidersUpdated()
+	}
 	d.cfgMu.Lock()
-	d.cfg.AppRules = appRules
-	d.cfg.DomainRules = domainRules
+	d.cfg.Providers = cleanProvs
 	d.cfg.IgnoredDomains = ignoredDomains
 	cfgCopy := d.cfg
 	d.cfgMu.Unlock()
@@ -111,6 +131,38 @@ func (d *daemonApp) UpdateRules(appRules []config.AppRule, domainRules []config.
 		return config.Save(d.cfgPath, cfgCopy)
 	}
 	return nil
+}
+
+func (d *daemonApp) UpdateGuard(guardCfg config.GuardConfig) error {
+	config.NormalizeGuardConfig(&guardCfg)
+	if d.probeMgr != nil {
+		d.probeMgr.SetIgnoredProxyPort(uint16(guardCfg.ListenPort))
+	}
+	if err := d.guardGateway.ApplyConfig(guardCfg); err != nil {
+		return err
+	}
+	d.cfgMu.Lock()
+	d.cfg.Guard = guardCfg
+	cfgCopy := d.cfg
+	d.cfgMu.Unlock()
+
+	log.Printf("guard config updated: enabled=%v listen=127.0.0.1:%d upstream=%q countries=%v sysProxy=%v onlyAllowed=%v",
+		guardCfg.Enabled, guardCfg.ListenPort, guardCfg.UpstreamAddr, guardCfg.AllowedCountries, guardCfg.SystemProxy, guardCfg.OnlyAllowedHosts)
+
+	if d.cfgPath != "" {
+		return config.Save(d.cfgPath, cfgCopy)
+	}
+	return nil
+}
+
+func (d *daemonApp) ProbeGuard(ctx context.Context) ipc.StatusPayload {
+	if d.guardGateway != nil {
+		d.guardGateway.ProbeUpstream(ctx)
+		if p := d.guardGateway.ListenPort(); p > 0 {
+			d.auditEngine.BackfillGuardExits(p, d.guardGateway.ExitForProvider)
+		}
+	}
+	return d.statusPayload()
 }
 
 func (d *daemonApp) ClearFlows() {
@@ -172,8 +224,9 @@ func runDaemon(args []string) {
 
 	procResolver := proc.NewResolver(30 * time.Second)
 	dnsCache := sniffer.NewDNSCache(4096, 5*time.Minute)
-	rulesEngine := rules.NewEngineWithIgnored(cfg.AppRules, cfg.DomainRules, cfg.IgnoredDomains)
+	rulesEngine := rules.NewProviderEngine(cfg.Providers, cfg.IgnoredDomains)
 	probeMgr := probe.NewManager(cfg.LocalProxyAddr, cfg.ClashAPIAddr, cfg.ClashAPISecret)
+	probeMgr.SetIgnoredProxyPort(uint16(cfg.Guard.ListenPort))
 
 	app := &daemonApp{
 		cfgPath:     *cfgPath,
@@ -185,7 +238,34 @@ func runDaemon(args []string) {
 	}
 
 	var ipcSrv *ipc.Server
-	auditEngine := audit.NewEngine(
+	var auditEngine *audit.Engine
+	var guardGateway *guard.Gateway
+
+	guardGateway = guard.NewGateway(cfg.Guard, rulesEngine, func(st guard.Status) {
+		if auditEngine != nil && st.Listening {
+			if p := guardGateway.ListenPort(); p > 0 {
+				if auditEngine.BackfillGuardExits(p, guardGateway.ExitForProvider) && ipcSrv != nil {
+					ipcSrv.BroadcastSnapshot()
+					return
+				}
+			}
+		}
+		if ipcSrv != nil {
+			ipcSrv.BroadcastStatus(app.statusPayload())
+		}
+	})
+	if geoDB != nil {
+		guardGateway.SetCountryLookup(func(ip string) string {
+			addr, err := netip.ParseAddr(ip)
+			if err != nil {
+				return ""
+			}
+			return geoDB.Lookup(addr).CountryCode
+		})
+	}
+	app.guardGateway = guardGateway
+
+	auditEngine = audit.NewEngine(
 		procResolver,
 		dnsCache,
 		rulesEngine,
@@ -198,7 +278,14 @@ func runDaemon(args []string) {
 			}
 		},
 	)
+	auditEngine.SetGuardExitProvider(guardGateway.ListenPort, guardGateway.ExitForProvider)
 	app.auditEngine = auditEngine
+
+	if err := guardGateway.Start(ctx); err != nil {
+		log.Printf("guard gateway start warning: %v", err)
+	} else if cfg.Guard.Enabled {
+		log.Printf("guard gateway listening on 127.0.0.1:%d -> upstream %q", cfg.Guard.ListenPort, cfg.Guard.UpstreamAddr)
+	}
 
 	ipcSrv = ipc.NewServer(cfg.SocketPath, app)
 	if err := ipcSrv.Start(ctx); err != nil {
@@ -245,6 +332,42 @@ func runDaemon(args []string) {
 		ipcSrv.BroadcastStatus(app.statusPayload())
 	}
 	log.Println("flowtapd stopped cleanly")
+}
+
+func runLock(args []string) {
+	fs := flag.NewFlagSet("flowtap-lock", flag.ExitOnError)
+	cfgPath := fs.String("config", config.DefaultConfigPath(), "path to config.yaml")
+	portFlag := fs.Int("port", 0, "FlowTap Guard Gateway local port (defaults to config guard.listen_port)")
+	noCheck := fs.Bool("no-check", false, "skip checking whether Guard Gateway is listening before exec")
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: flowtap-lock [-port 18900] [-no-check] <command> [args...]\n")
+		fmt.Fprintf(os.Stderr, "Example: flowtap-lock claude\n")
+	}
+	_ = fs.Parse(args)
+
+	cmdArgs := fs.Args()
+	if len(cmdArgs) > 0 && cmdArgs[0] == "--" {
+		cmdArgs = cmdArgs[1:]
+	}
+	if len(cmdArgs) == 0 {
+		fs.Usage()
+		os.Exit(2)
+	}
+
+	port := *portFlag
+	if port <= 0 {
+		cfg, err := config.Load(*cfgPath)
+		if err == nil && cfg.Guard.ListenPort > 0 {
+			port = cfg.Guard.ListenPort
+		} else {
+			port = config.DefaultGuardListenPort
+		}
+	}
+
+	if err := guard.ExecLocked(port, *noCheck, cmdArgs); err != nil {
+		fmt.Fprintf(os.Stderr, "[flowtap-lock] %v\n", err)
+		os.Exit(1)
+	}
 }
 
 func runProbe(args []string) {

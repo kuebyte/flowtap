@@ -16,23 +16,25 @@ import (
 type fakeHandler struct {
 	monitoring bool
 	flows      []audit.FlowRecord
-	apps       []config.AppRule
-	domains    []config.DomainRule
+	providers  []config.AIProvider
 	ignored    []config.DomainRule
 }
 
-func (f *fakeHandler) Snapshot() (StatusPayload, []audit.FlowRecord, []config.AppRule, []config.DomainRule, []config.DomainRule) {
-	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}, f.flows, f.apps, f.domains, f.ignored
+func (f *fakeHandler) Snapshot() (StatusPayload, []audit.FlowRecord, []config.AIProvider, []config.DomainRule) {
+	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}, f.flows, f.providers, f.ignored
 }
 func (f *fakeHandler) SetMonitoring(enabled bool) { f.monitoring = enabled }
 func (f *fakeHandler) ProbeNow(ctx context.Context) StatusPayload {
 	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}
 }
-func (f *fakeHandler) UpdateRules(a []config.AppRule, d []config.DomainRule, ign []config.DomainRule) error {
-	f.apps = a
-	f.domains = d
+func (f *fakeHandler) UpdateProviders(p []config.AIProvider, ign []config.DomainRule) error {
+	f.providers = p
 	f.ignored = ign
 	return nil
+}
+func (f *fakeHandler) UpdateGuard(g config.GuardConfig) error { return nil }
+func (f *fakeHandler) ProbeGuard(ctx context.Context) StatusPayload {
+	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}
 }
 func (f *fakeHandler) ClearFlows()     { f.flows = nil }
 func (f *fakeHandler) RequestRestart() {}
@@ -41,8 +43,7 @@ func TestUnixSocketIPC(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "flowtapd.sock")
 	h := &fakeHandler{
 		monitoring: true,
-		apps:       config.Default().AppRules,
-		domains:    config.Default().DomainRules,
+		providers:  config.DefaultProviders(),
 	}
 	srv := NewServer(sock, h)
 	ctx, cancel := context.WithCancel(context.Background())

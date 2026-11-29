@@ -15,8 +15,7 @@ import (
 )
 
 func TestEngineClassifiesProxyTUNAndDirect(t *testing.T) {
-	cfg := config.Default()
-	rEngine := rules.NewEngine(cfg.AppRules, cfg.DomainRules)
+	rEngine := rules.NewProviderEngine(config.DefaultProviders(), nil)
 	dnsCache := sniffer.NewDNSCache(1024, time.Minute)
 	dnsCache.Put(netip.MustParseAddr("198.18.0.42"), "claude.ai", time.Minute)
 	dnsCache.Put(netip.MustParseAddr("34.120.88.21"), "statsig.anthropic.com", time.Minute)
@@ -117,9 +116,9 @@ func TestEngineClassifiesProxyTUNAndDirect(t *testing.T) {
 }
 
 func TestEngineDropsInboundToLocalInterfaceIPAndBackfillsExit(t *testing.T) {
-	cfg := config.Default()
-	rEngine := rules.NewEngine(cfg.AppRules, cfg.DomainRules)
+	rEngine := rules.NewProviderEngine(config.DefaultProviders(), nil)
 	dnsCache := sniffer.NewDNSCache(256, time.Minute)
+	dnsCache.Put(netip.MustParseAddr("30.100.19.254"), "api.openai.com", time.Minute)
 	db, _ := geoip.Open("")
 	eng := NewEngine(proc.NewResolver(time.Second), dnsCache, rEngine, db, nil, "", nil)
 
@@ -187,8 +186,7 @@ func TestEngineDropsInboundToLocalInterfaceIPAndBackfillsExit(t *testing.T) {
 }
 
 func TestEngineSeparatesTUNProxyAndDirectExits(t *testing.T) {
-	cfg := config.Default()
-	rEngine := rules.NewEngine(cfg.AppRules, cfg.DomainRules)
+	rEngine := rules.NewProviderEngine(config.DefaultProviders(), nil)
 	dnsCache := sniffer.NewDNSCache(256, time.Minute)
 	dnsCache.Put(netip.MustParseAddr("30.100.40.209"), "chatgpt.com", time.Minute)
 	dnsCache.Put(netip.MustParseAddr("34.120.88.21"), "statsig.anthropic.com", time.Minute)
@@ -261,5 +259,97 @@ func TestEngineSeparatesTUNProxyAndDirectExits(t *testing.T) {
 	}
 	if got := byPath[PathDirect]; got.ExitIP != "203.0.113.25" || got.ExitCountryCode != "CN" {
 		t.Errorf("PathDirect got %s (%s), want 203.0.113.25 (CN)", got.ExitIP, got.ExitCountryCode)
+	}
+}
+
+func TestEngineAttributesGuardGatewayFlows(t *testing.T) {
+	rEngine := rules.NewProviderEngine(config.DefaultProviders(), nil)
+	dnsCache := sniffer.NewDNSCache(256, time.Minute)
+	db, _ := geoip.Open("")
+	eng := NewEngine(proc.NewResolver(time.Second), dnsCache, rEngine, db, nil, "", nil)
+
+	eng.SetGuardExitProvider(
+		func() uint16 { return 18900 },
+		func(providerID string) (probe.ExitInfo, bool) {
+			if providerID == "claude" {
+				return probe.ExitInfo{
+					IP:          "198.51.100.42",
+					CountryCode: "US",
+					City:        "Washington",
+					ASN:         "AS64512",
+					LatencyMs:   55,
+				}, true
+			}
+			return probe.ExitInfo{}, false
+		},
+	)
+
+	eng.HandlePacket(capture.Packet{
+		Timestamp: time.Now(),
+		IfName:    "lo0",
+		Direction: capture.DirOutbound,
+		PID:       91111,
+		Comm:      "pi",
+		Proto:     capture.ProtoTCP,
+		SrcIP:     netip.MustParseAddr("127.0.0.1"),
+		SrcPort:   61111,
+		DstIP:     netip.MustParseAddr("127.0.0.1"),
+		DstPort:   18900,
+		Payload:   []byte("CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n"),
+		Length:    256,
+	})
+
+	flows := eng.SnapshotFlows()
+	if len(flows) != 1 {
+		t.Fatalf("expected 1 guarded flow, got %d: %+v", len(flows), flows)
+	}
+	f := flows[0]
+	if f.AppRuleID != "claude" || f.PathKind != PathProxy || f.ExitIP != "198.51.100.42" || f.ExitCountryCode != "US" || f.ExitNode != "出口锁" {
+		t.Fatalf("unexpected guarded flow attribution: %+v", f)
+	}
+}
+
+func TestEngineSkipsLoopbackProxyCoreEchoButKeepsDirectLeak(t *testing.T) {
+	rEngine := rules.NewProviderEngine(config.DefaultProviders(), nil)
+	dnsCache := sniffer.NewDNSCache(256, time.Minute)
+	dnsCache.Put(netip.MustParseAddr("220.181.174.161"), "update.googleapis.com", time.Minute)
+	db, _ := geoip.Open("")
+	eng := NewEngine(proc.NewResolver(time.Second), dnsCache, rEngine, db, nil, "", nil)
+
+	now := time.Now()
+	// 1. Loopback server-side echo by verge-mihomo on lo0:7897 MUST be skipped (prevents double counting).
+	eng.HandlePacket(capture.Packet{
+		Timestamp: now,
+		IfName:    "lo0",
+		Direction: capture.DirOutbound,
+		PID:       25784,
+		Comm:      "verge-mihomo",
+		Proto:     capture.ProtoTCP,
+		SrcIP:     netip.MustParseAddr("127.0.0.1"),
+		SrcPort:   51000,
+		DstIP:     netip.MustParseAddr("127.0.0.1"),
+		DstPort:   7897,
+		Payload:   []byte("CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\n\r\n"),
+		Length:    200,
+	})
+
+	// 2. Real en0 DIRECT leak by verge-mihomo MUST still be captured!
+	eng.HandlePacket(capture.Packet{
+		Timestamp: now.Add(time.Second),
+		IfName:    "en0",
+		Direction: capture.DirOutbound,
+		PID:       25784,
+		Comm:      "verge-mihomo",
+		Proto:     capture.ProtoTCP,
+		SrcIP:     netip.MustParseAddr("172.27.30.162"),
+		SrcPort:   51001,
+		DstIP:     netip.MustParseAddr("220.181.174.161"),
+		DstPort:   443,
+		Length:    300,
+	})
+
+	flows := eng.SnapshotFlows()
+	if len(flows) != 1 || flows[0].PathKind != PathDirect || flows[0].TargetDomain != "update.googleapis.com" {
+		t.Fatalf("expected only real direct leak captured, got %+v", flows)
 	}
 }

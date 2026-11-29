@@ -12,6 +12,7 @@ import (
 
 	"github.com/kouxh/flowtap/core/internal/audit"
 	"github.com/kouxh/flowtap/core/internal/config"
+	"github.com/kouxh/flowtap/core/internal/guard"
 	"github.com/kouxh/flowtap/core/internal/probe"
 )
 
@@ -20,6 +21,7 @@ type StatusPayload struct {
 	GeoIPReady   bool           `json:"geoipReady"`
 	CaptureError string         `json:"captureError,omitempty"`
 	Probe        probe.Snapshot `json:"probe"`
+	Guard        guard.Status   `json:"guard"`
 }
 
 type EventMessage struct {
@@ -30,8 +32,7 @@ type EventMessage struct {
 	Status         *StatusPayload      `json:"status,omitempty"`
 	Flow           *audit.FlowRecord   `json:"flow,omitempty"`
 	Flows          []audit.FlowRecord  `json:"flows,omitempty"`
-	AppRules       []config.AppRule    `json:"appRules,omitempty"`
-	DomainRules    []config.DomainRule `json:"domainRules,omitempty"`
+	Providers      []config.AIProvider `json:"providers,omitempty"`
 	IgnoredDomains []config.DomainRule `json:"ignoredDomains,omitempty"`
 }
 
@@ -39,16 +40,18 @@ type ClientRequest struct {
 	ID             string              `json:"id"`
 	Method         string              `json:"method"`
 	Enabled        *bool               `json:"enabled,omitempty"`
-	AppRules       []config.AppRule    `json:"appRules,omitempty"`
-	DomainRules    []config.DomainRule `json:"domainRules,omitempty"`
+	Providers      []config.AIProvider `json:"providers,omitempty"`
 	IgnoredDomains []config.DomainRule `json:"ignoredDomains,omitempty"`
+	Guard          *config.GuardConfig `json:"guard,omitempty"`
 }
 
 type Handler interface {
-	Snapshot() (StatusPayload, []audit.FlowRecord, []config.AppRule, []config.DomainRule, []config.DomainRule)
+	Snapshot() (StatusPayload, []audit.FlowRecord, []config.AIProvider, []config.DomainRule)
 	SetMonitoring(enabled bool)
 	ProbeNow(ctx context.Context) StatusPayload
-	UpdateRules(appRules []config.AppRule, domainRules []config.DomainRule, ignoredDomains []config.DomainRule) error
+	UpdateProviders(providers []config.AIProvider, ignoredDomains []config.DomainRule) error
+	UpdateGuard(guardCfg config.GuardConfig) error
+	ProbeGuard(ctx context.Context) StatusPayload
 	ClearFlows()
 	RequestRestart()
 }
@@ -134,13 +137,12 @@ func (s *Server) BroadcastStatus(status StatusPayload) {
 }
 
 func (s *Server) BroadcastSnapshot() {
-	st, flows, apps, domains, ignored := s.handler.Snapshot()
+	st, flows, providers, ignored := s.handler.Snapshot()
 	s.broadcast(EventMessage{
 		Type:           "snapshot",
 		Status:         &st,
 		Flows:          flows,
-		AppRules:       apps,
-		DomainRules:    domains,
+		Providers:      providers,
 		IgnoredDomains: ignored,
 	})
 }
@@ -196,13 +198,12 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn) {
 	}()
 
 	// Push full initial snapshot immediately on connect
-	st, flows, apps, domains, ignored := s.handler.Snapshot()
+	st, flows, providers, ignored := s.handler.Snapshot()
 	if line, err := encodeLine(EventMessage{
 		Type:           "snapshot",
 		Status:         &st,
 		Flows:          flows,
-		AppRules:       apps,
-		DomainRules:    domains,
+		Providers:      providers,
 		IgnoredDomains: ignored,
 	}); err == nil {
 		select {
@@ -240,7 +241,7 @@ func (s *Server) dispatchRequest(ctx context.Context, sub *clientSub, req Client
 		}
 		s.handler.SetMonitoring(*req.Enabled)
 		s.sendAck(sub, req.ID, true, "")
-		st, _, _, _, _ := s.handler.Snapshot()
+		st, _, _, _ := s.handler.Snapshot()
 		s.BroadcastStatus(st)
 
 	case "probe_now":
@@ -250,13 +251,33 @@ func (s *Server) dispatchRequest(ctx context.Context, sub *clientSub, req Client
 			s.BroadcastStatus(st)
 		}()
 
-	case "update_rules":
-		if err := s.handler.UpdateRules(req.AppRules, req.DomainRules, req.IgnoredDomains); err != nil {
+	case "update_providers", "update_rules":
+		if err := s.handler.UpdateProviders(req.Providers, req.IgnoredDomains); err != nil {
 			s.sendAck(sub, req.ID, false, err.Error())
 			return
 		}
 		s.sendAck(sub, req.ID, true, "")
 		s.BroadcastSnapshot()
+
+	case "update_guard":
+		if req.Guard == nil {
+			s.sendAck(sub, req.ID, false, "missing guard config")
+			return
+		}
+		if err := s.handler.UpdateGuard(*req.Guard); err != nil {
+			s.sendAck(sub, req.ID, false, err.Error())
+			return
+		}
+		s.sendAck(sub, req.ID, true, "")
+		st, _, _, _ := s.handler.Snapshot()
+		s.BroadcastStatus(st)
+
+	case "probe_guard":
+		s.sendAck(sub, req.ID, true, "")
+		go func() {
+			st := s.handler.ProbeGuard(ctx)
+			s.BroadcastStatus(st)
+		}()
 
 	case "clear_flows":
 		s.handler.ClearFlows()

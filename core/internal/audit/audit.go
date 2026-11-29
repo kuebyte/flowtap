@@ -82,8 +82,10 @@ type Engine struct {
 	procResolver *proc.Resolver
 	dnsCache     *sniffer.DNSCache
 	rulesEngine  *rules.Engine
-	geoDB        *geoip.DB
-	probeMgr     *probe.Manager
+	geoDB         *geoip.DB
+	probeMgr      *probe.Manager
+	guardPortFn   func() uint16
+	guardExitFn   func(providerID string) (exit probe.ExitInfo, guarded bool)
 
 	connDomains map[connKey]connDomainEntry
 	activeFlows map[flowAggKey]int // index into flows slice? no, keyed by record ID
@@ -174,6 +176,88 @@ func (e *Engine) isLocalHostIP(ip netip.Addr, now time.Time) bool {
 		e.mu.Unlock()
 	}
 	return found
+}
+
+// SetGuardExitProvider registers FlowTap's local Guard Gateway so flows routed through
+// 127.0.0.1:<guardPort> are recognized and attributed to the exact provider upstream exit
+// (or to TUN/system route when passed through for non-guarded providers).
+func (e *Engine) SetGuardExitProvider(
+	portFn func() uint16,
+	exitFn func(providerID string) (exit probe.ExitInfo, guarded bool),
+) {
+	e.mu.Lock()
+	e.guardPortFn = portFn
+	e.guardExitFn = exitFn
+	e.mu.Unlock()
+}
+
+// BackfillGuardExits updates any pending flows routed through guardPort once upstream probe completes.
+func (e *Engine) BackfillGuardExits(guardPort uint16, lookup func(providerID string) (probe.ExitInfo, bool)) bool {
+	if guardPort == 0 || lookup == nil {
+		return false
+	}
+	changed := false
+	e.mu.Lock()
+	for _, rec := range e.flowByID {
+		if rec.PathKind != PathProxy || rec.TargetPort != guardPort {
+			continue
+		}
+		if rec.ExitIP != "" && rec.ExitIP != "探测中" {
+			continue
+		}
+		info, guarded := lookup(rec.AppRuleID)
+		if !guarded || info.IP == "" {
+			continue
+		}
+		rec.ExitIP = info.IP
+		cc := info.CountryCode
+		city := info.City
+		if cc == "" && e.geoDB != nil {
+			if addr, err := netip.ParseAddr(info.IP); err == nil {
+				res := e.geoDB.Lookup(addr)
+				cc = res.CountryCode
+				if city == "" {
+					city = res.City
+				}
+			}
+		}
+		if cc != "" {
+			rec.ExitCountryCode = cc
+		}
+		if city != "" {
+			rec.ExitCity = city
+		}
+		if info.ASN != "" {
+			rec.ExitASN = info.ASN
+		}
+		if info.LatencyMs > 0 {
+			rec.LatencyMs = info.LatencyMs
+		}
+		rec.ExitNode = "出口锁"
+		changed = true
+	}
+	e.mu.Unlock()
+	return changed
+}
+
+func (e *Engine) guardPort() uint16 {
+	e.mu.RLock()
+	fn := e.guardPortFn
+	e.mu.RUnlock()
+	if fn == nil {
+		return 0
+	}
+	return fn()
+}
+
+func (e *Engine) guardExitForProvider(providerID string) (probe.ExitInfo, bool) {
+	e.mu.RLock()
+	fn := e.guardExitFn
+	e.mu.RUnlock()
+	if fn == nil {
+		return probe.ExitInfo{}, false
+	}
+	return fn(providerID)
 }
 
 // BackfillPendingExits updates any early flows recorded as "探测中" once the corresponding path probe finishes.
@@ -290,15 +374,10 @@ func (e *Engine) SnapshotFlows() []FlowRecord {
 	return out
 }
 
-func (e *Engine) UpdateRules(appRules []config.AppRule, domainRules []config.DomainRule, ignoredDomains []config.DomainRule) {
-	e.rulesEngine.UpdateAll(appRules, domainRules, ignoredDomains)
+func (e *Engine) UpdateProviders(providers []config.AIProvider, ignoredDomains []config.DomainRule) {
+	e.rulesEngine.UpdateProviders(providers, ignoredDomains)
 
-	// Immediately prune any existing flows that are now ignored or excluded by onlyMatchedDomains.
-	appRuleByID := make(map[string]config.AppRule, len(appRules))
-	for _, r := range appRules {
-		appRuleByID[r.ID] = r
-	}
-
+	// Immediately prune any existing flows that are now ignored or no longer match any enabled provider.
 	e.mu.Lock()
 	keptOrder := make([]string, 0, len(e.flowOrder))
 	for _, id := range e.flowOrder {
@@ -310,15 +389,11 @@ func (e *Engine) UpdateRules(appRules []config.AppRule, domainRules []config.Dom
 			delete(e.flowByID, id)
 			continue
 		}
-		if rule, exists := appRuleByID[rec.AppRuleID]; exists {
-			if !rule.Enabled {
-				delete(e.flowByID, id)
-				continue
-			}
-			if (rule.OnlyMatchedDomains || rule.MatchKind == config.MatchDomainOnly) && !e.rulesEngine.MatchesMonitoredDomain(rec.TargetDomain) {
-				delete(e.flowByID, id)
-				continue
-			}
+		if p, matched := e.rulesEngine.MatchProvider(rec.TargetDomain); !matched {
+			delete(e.flowByID, id)
+			continue
+		} else {
+			rec.AppRuleID = p.ID
 		}
 		keptOrder = append(keptOrder, id)
 	}
@@ -438,6 +513,12 @@ func (e *Engine) HandlePacket(pkt capture.Packet) {
 
 	// 4. Resolve macOS process metadata (path, KERN_PROCARGS2 cmdline, parent tree).
 	pinfo := e.procResolver.Resolve(pid, comm)
+	// Skip loopback server-side echo packets attributed to the local proxy core itself
+	// (e.g. verge-mihomo receiving flowtapd's forwarded CONNECT on 127.0.0.1:7897), while
+	// still capturing any real en0/utun outbound leaks made by that proxy core!
+	if pathKind == PathProxy && pkt.DstIP.IsLoopback() && isLocalProxyCoreName(pinfo.Name, comm) {
+		return
+	}
 	pmeta := toRulesProcessMeta(pinfo)
 
 	// 5. Match against configured App OR Domain rules.
@@ -456,11 +537,30 @@ func (e *Engine) HandlePacket(pkt capture.Packet) {
 		targetDomain = pkt.DstIP.String()
 	}
 
-	if pathKind == PathProxy && e.probeMgr != nil && pkt.DstIP.IsLoopback() && pkt.DstPort > 0 {
+	guardPort := e.guardPort()
+	isGuardPort := pathKind == PathProxy && pkt.DstIP.IsLoopback() && guardPort > 0 && pkt.DstPort == guardPort
+
+	if pathKind == PathProxy && !isGuardPort && e.probeMgr != nil && pkt.DstIP.IsLoopback() && pkt.DstPort > 0 {
 		e.probeMgr.NoteObservedProxy(net.JoinHostPort(pkt.DstIP.String(), strconv.Itoa(int(pkt.DstPort))))
 	}
 
-	exitIP, exitCC, exitCity, exitASN, exitNode, latencyMs, effectivePath := e.resolveExitInfo(pathKind, targetDomain, pkt.DstIP)
+	var exitIP, exitCC, exitCity, exitASN, exitNode string
+	var latencyMs int
+	var effectivePath RoutePathKind
+	if isGuardPort {
+		if guardExit, guarded := e.guardExitForProvider(match.AppRuleID); guarded {
+			exitIP, exitCC, exitCity, exitASN, exitNode, latencyMs = e.formatGuardExit(guardExit)
+			effectivePath = PathProxy
+		} else {
+			// Traffic hit local Guard Gateway for a non-guarded AI provider -> passed through via OS default route.
+			exitIP, exitCC, exitCity, exitASN, exitNode, latencyMs, effectivePath = e.resolveExitInfo(PathTUN, targetDomain, pkt.DstIP)
+			if exitNode == "TUN" {
+				exitNode = "透传"
+			}
+		}
+	} else {
+		exitIP, exitCC, exitCity, exitASN, exitNode, latencyMs, effectivePath = e.resolveExitInfo(pathKind, targetDomain, pkt.DstIP)
+	}
 
 	// 7. Aggregate into flow window (30s per logical flow) and broadcast update.
 	aggKey := flowAggKey{
@@ -558,6 +658,9 @@ func (e *Engine) classifyPath(ifName string, dstIP netip.Addr, dstPort uint16, s
 		if isProxyPort {
 			return PathProxy, true
 		}
+		if gp := e.guardPort(); gp > 0 && dstPort == gp {
+			return PathProxy, true
+		}
 		if e.probeMgr != nil {
 			snap := e.probeMgr.Snapshot()
 			if p, ok := extractPortFromAddr(snap.DetectedProxy); ok && p == dstPort {
@@ -580,6 +683,25 @@ func (e *Engine) classifyPath(ifName string, dstIP netip.Addr, dstPort uint16, s
 		return "", false
 	}
 	return PathDirect, true
+}
+
+func (e *Engine) formatGuardExit(info probe.ExitInfo) (ip, cc, city, asn, node string, latency int) {
+	ip = fallbackStr(info.IP, "探测中")
+	cc = info.CountryCode
+	city = info.City
+	asn = info.ASN
+	node = "出口锁"
+	latency = info.LatencyMs
+	if cc == "" && e.geoDB != nil {
+		if addr, err := netip.ParseAddr(info.IP); err == nil {
+			res := e.geoDB.Lookup(addr)
+			cc = res.CountryCode
+			if city == "" {
+				city = res.City
+			}
+		}
+	}
+	return
 }
 
 func (e *Engine) resolveExitInfo(pathKind RoutePathKind, domain string, dstIP netip.Addr) (ip, cc, city, asn, node string, latency int, effectivePath RoutePathKind) {
@@ -688,6 +810,17 @@ func toRulesProcessMeta(p proc.Info) rules.ProcessMeta {
 		CommandLine: p.CommandLine,
 		Ancestors:   anc,
 	}
+}
+
+func isLocalProxyCoreName(resolvedName, comm string) bool {
+	for _, raw := range []string{resolvedName, comm} {
+		n := strings.ToLower(strings.TrimSpace(raw))
+		switch n {
+		case "verge-mihomo", "mihomo", "clash", "clash-meta", "sing-box", "flowtapd":
+			return true
+		}
+	}
+	return false
 }
 
 func isPrivateLAN(ip netip.Addr) bool {

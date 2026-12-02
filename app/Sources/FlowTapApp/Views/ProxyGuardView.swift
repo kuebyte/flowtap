@@ -1,0 +1,938 @@
+import SwiftUI
+import AppKit
+
+struct ProxyGuardView: View {
+    @Bindable var store: AppStore
+    let palette: FlowTapPalette
+
+    @State private var upstreamInput: String = ""
+    @State private var listenPortInput: String = "18900"
+    @State private var onlyAllowedHosts: Bool = false
+    @State private var hasSyncedFromDaemon = false
+
+    @State private var detectedProxies: [GuardLauncher.DetectedLocalProxy] = []
+    @State private var shellEnvEnabled = GuardLauncher.isShellEnvEnabled
+    @State private var cliInstalled = GuardLauncher.isCLIInstalled
+
+    @State private var editingProviderID: String? = nil
+    @State private var providerUpstreamInput: String = ""
+
+    @State private var showAdvanced = false
+    @State private var copiedClashSnippet = false
+    @State private var copiedSourceCmd = false
+    @State private var noticeText: String? = nil
+    @State private var noticeShowSourceCopy = false
+    @State private var noticeIsError = false
+
+    private let clashSnippet = """
+    listeners:
+      - name: flowtap-lock
+        type: mixed
+        port: 17890
+        proxy: 你的干净VPS节点名
+    """
+
+    private var guardStatus: GuardStatus? {
+        store.guardStatus
+    }
+
+    private var currentPort: Int {
+        if let p = Int(listenPortInput.trimmingCharacters(in: .whitespaces)), p > 0, p <= 65535 {
+            return p
+        }
+        return guardStatus?.parsedPort ?? 18900
+    }
+
+    private var isCountryLocked: Bool {
+        !(guardStatus?.allowedCountries.isEmpty ?? true)
+    }
+
+    private var upstreamCountryCode: String {
+        guardStatus?.upstreamExit.countryCode.uppercased() ?? ""
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Minimal Header
+            HStack(spacing: 10) {
+                Text("代理防护")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.primaryText)
+
+                statusBadge
+
+                Spacer()
+
+                HStack(spacing: 8) {
+                    Text(guardStatus?.enabled == true ? "已开启" : "未开启")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.mutedText)
+                    FlowTapToggle(
+                        isOn: Binding(
+                            get: { guardStatus?.enabled ?? false },
+                            set: { on in toggleMaster(on) }
+                        ),
+                        palette: palette
+                    )
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 22)
+            .padding(.bottom, 16)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    proxyCard
+                    providersGuardCard
+                    accessModeCard
+                    advancedSection
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 26)
+            }
+        }
+        .onAppear {
+            syncFromStatus(force: true)
+            shellEnvEnabled = GuardLauncher.isShellEnvEnabled
+            cliInstalled = GuardLauncher.isCLIInstalled
+            Task {
+                detectedProxies = await GuardLauncher.detectLocalProxies()
+            }
+        }
+        .onChange(of: store.guardStatus) { _, _ in
+            syncFromStatus(force: false)
+            shellEnvEnabled = GuardLauncher.isShellEnvEnabled
+        }
+    }
+
+    // MARK: - Top Status Pill
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        let info: (text: String, color: Color) = {
+            guard let g = guardStatus, g.enabled else {
+                return ("未开启", palette.mutedText)
+            }
+            switch g.state {
+            case "ready":
+                if let cc = g.allowedCountries.first, !cc.isEmpty {
+                    return ("已锁定 · \(CountryCatalog.chineseName(for: cc))", palette.green)
+                }
+                return ("运行中", palette.green)
+            case "tripped":
+                return ("已断网防漏", palette.red)
+            case "probing":
+                return ("校验中…", palette.amber)
+            default:
+                return ("请选择代理", palette.amber)
+            }
+        }()
+
+        Text(info.text)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(info.color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2.5)
+            .background(Capsule().fill(info.color.opacity(0.14)))
+    }
+
+    // MARK: - Block 1: 默认干净代理
+
+    private var proxyCard: some View {
+        let g = guardStatus
+        let exit = g?.upstreamExit
+        let hasIP = !(exit?.ip.isEmpty ?? true)
+        let isTripped = g?.enabled == true && g?.state == "tripped"
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("默认干净代理")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(palette.primaryText)
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 13) {
+                    if hasIP, let cc = exit?.countryCode, !cc.isEmpty {
+                        Flag43View(countryCode: cc, height: 28)
+                    } else {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(palette.subtleBg)
+                                .frame(width: 39, height: 28)
+                            Image(systemName: isTripped ? "exclamationmark.shield.fill" : "lock.shield")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(isTripped ? palette.red : palette.mutedText)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        if hasIP, let exit {
+                            HStack(spacing: 8) {
+                                Text(exit.ip)
+                                    .font(.system(size: 18, weight: .semibold, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(palette.primaryText)
+                                Text(CountryCatalog.chineseName(for: exit.countryCode))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(isTripped ? palette.red : palette.secondaryText)
+                            }
+                            let meta = [exit.city, exit.asn].filter { !$0.isEmpty }.joined(separator: " · ")
+                            if !meta.isEmpty {
+                                Text(meta)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(palette.mutedText)
+                            }
+                        } else {
+                            Text(g?.enabled == true ? (g?.state == "probing" ? "正在验证代理出口…" : "等待连接代理") : "指定一个干净代理端口即可开启服务防护")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(palette.primaryText)
+                            Text("断线或出口漂移时自动断网防漏，绝不回落直连")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.mutedText)
+                        }
+                    }
+
+                    Spacer()
+
+                    if let ms = exit?.latencyMs, ms > 0 {
+                        Text("\(ms) ms")
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.green)
+                    }
+
+                    if g?.enabled == true && !(g?.upstreamAddr.isEmpty ?? true) {
+                        Button {
+                            store.probeGuardNow()
+                        } label: {
+                            Text(store.guardToast ?? "重新校验")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(palette.secondaryText)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.subtleBg))
+                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(palette.hairline, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if let alert = activeAlertMessage(for: g) {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(palette.red)
+                            .frame(width: 6, height: 6)
+                        Text(alert)
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.red)
+                            .lineLimit(2)
+                        Spacer(minLength: 6)
+                        if isTripped && !upstreamCountryCode.isEmpty {
+                            Button("改为锁定\(CountryCatalog.chineseName(for: upstreamCountryCode))") {
+                                applyGuard(enabled: true, countries: [upstreamCountryCode], sysProxy: g?.systemProxy ?? false)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.blue)
+                        }
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.red.opacity(0.10)))
+                }
+
+                HStack(spacing: 8) {
+                    TextField("输入代理地址，例如 127.0.0.1:7897 或 socks5://127.0.0.1:1080", text: $upstreamInput)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(palette.primaryText)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.subtleBg))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.hairline, lineWidth: 1))
+                        .onSubmit { saveUpstreamAndEnable() }
+
+                    Button {
+                        saveUpstreamAndEnable()
+                    } label: {
+                        Text(g?.enabled == true ? "应用" : "开启防护")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.blue)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.blue.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(upstreamInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .opacity(upstreamInput.trimmingCharacters(in: .whitespaces).isEmpty ? 0.45 : 1)
+                }
+
+                if !detectedProxies.isEmpty {
+                    HStack(spacing: 8) {
+                        Text("检测到本机代理：")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.mutedText)
+
+                        ForEach(detectedProxies) { item in
+                            let selected = upstreamInput.trimmingCharacters(in: .whitespaces) == item.address && g?.enabled == true
+                            Button {
+                                upstreamInput = item.address
+                                applyGuard(enabled: true, countries: g?.allowedCountries ?? [], sysProxy: g?.systemProxy ?? false)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(selected ? palette.green : palette.blue.opacity(0.75))
+                                        .frame(width: 5, height: 5)
+                                    Text("\(item.address) · \(item.label)")
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(selected ? palette.primaryText : palette.secondaryText)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(selected ? palette.selectedRowBg : palette.subtleBg)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Rectangle().fill(palette.hairline).frame(height: 1)
+
+                Button {
+                    toggleCurrentCountryLock()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: isCountryLocked ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 14))
+                            .foregroundStyle(isCountryLocked ? palette.green : palette.mutedText)
+                        Text(countryLockLabel)
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.secondaryText)
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(upstreamCountryCode.isEmpty && !isCountryLocked)
+                .opacity((upstreamCountryCode.isEmpty && !isCountryLocked) ? 0.5 : 1)
+            }
+            .padding(18)
+            .background(
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.heroBg)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(
+                            RadialGradient(
+                                colors: [isTripped ? palette.red.opacity(0.09) : palette.heroGlow, Color.clear],
+                                center: .topLeading,
+                                startRadius: 4,
+                                endRadius: 300
+                            )
+                        )
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(isTripped ? palette.red.opacity(0.35) : palette.heroBorder, lineWidth: 1)
+            )
+        }
+    }
+
+    // MARK: - Block 2: 按 AI 商家防护（零进程清单）
+
+    private var providersGuardCard: some View {
+        let enabledProviders = store.providers.filter(\.enabled)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("按服务防护")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.primaryText)
+                Text("命中目标域名强制走指定代理，其余网页原样透传当前网络")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.mutedText)
+                Spacer()
+                Button {
+                    store.activeTab = .rules
+                } label: {
+                    Text("管理服务 →")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.blue)
+                }
+                .buttonStyle(.plain)
+            }
+
+            VStack(spacing: 0) {
+                if enabledProviders.isEmpty {
+                    Text("请先在「监听目标」启用至少一个服务")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.mutedText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                } else {
+                    ForEach(Array(enabledProviders.enumerated()), id: \.element.id) { idx, provider in
+                        if idx > 0 {
+                            Rectangle().fill(palette.hairline).frame(height: 1)
+                        }
+                        providerGuardRow(provider)
+                    }
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.cardBg))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
+        }
+    }
+
+    @ViewBuilder
+    private func providerGuardRow(_ provider: AIProvider) -> some View {
+        let isEditing = (editingProviderID == provider.id)
+        let customUp = provider.trimmedUpstream
+        let exitInfo = guardStatus?.providerExits?[provider.id]
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(provider.name)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(provider.guardEnabled ? palette.primaryText : palette.mutedText)
+
+                        if provider.guardEnabled, let exit = exitInfo, !exit.ip.isEmpty {
+                            Text("\(exit.ip) · \(CountryCatalog.chineseName(for: exit.countryCode))")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.green)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(palette.green.opacity(0.12)))
+                        }
+                    }
+
+                    Text(providerRouteSubtitle(provider: provider, customUp: customUp))
+                        .font(.system(size: 11.5, design: customUp.isEmpty ? .default : .monospaced))
+                        .foregroundStyle(palette.mutedText)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                if provider.guardEnabled {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            if isEditing {
+                                editingProviderID = nil
+                            } else {
+                                editingProviderID = provider.id
+                                providerUpstreamInput = customUp
+                            }
+                        }
+                    } label: {
+                        Text(isEditing ? "取消" : (customUp.isEmpty ? "单独换端口" : "修改端口"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.secondaryText)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(palette.subtleBg))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                FlowTapToggle(
+                    isOn: Binding(
+                        get: { provider.guardEnabled },
+                        set: { _ in store.toggleProviderGuard(provider.id) }
+                    ),
+                    palette: palette
+                )
+            }
+
+            if isEditing {
+                HStack(spacing: 8) {
+                    TextField("留空复用默认代理；或填独立端口如 127.0.0.1:17891", text: $providerUpstreamInput)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(palette.primaryText)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.subtleBg))
+                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(palette.hairline, lineWidth: 1))
+                        .onSubmit {
+                            store.setProviderUpstream(provider.id, upstream: providerUpstreamInput)
+                            editingProviderID = nil
+                        }
+
+                    Button("保存") {
+                        store.setProviderUpstream(provider.id, upstream: providerUpstreamInput)
+                        editingProviderID = nil
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.blue)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.blue.opacity(0.14)))
+
+                    if !customUp.isEmpty {
+                        Button("恢复默认") {
+                            store.setProviderUpstream(provider.id, upstream: "")
+                            editingProviderID = nil
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.mutedText)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func providerRouteSubtitle(provider: AIProvider, customUp: String) -> String {
+        if !provider.guardEnabled {
+            return "未开启防护 · 沿用当前系统网络"
+        }
+        if !customUp.isEmpty {
+            return "独立代理：\(customUp)"
+        }
+        let locked = guardStatus?.allowedCountries.first.map { " · 锁定\(CountryCatalog.chineseName(for: $0))" } ?? ""
+        return "使用上方默认代理\(locked) · \(provider.domains.prefix(3).joined(separator: ", "))"
+    }
+
+    // MARK: - Block 3: 流量接入（免配进程）
+
+    private var accessModeCard: some View {
+        let g = guardStatus
+        let sysActive = g?.systemProxyActive == true
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("流量接入")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.primaryText)
+                Text("全局自动识别上方服务，无需逐个配置进程")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.mutedText)
+                Spacer()
+            }
+
+            VStack(spacing: 0) {
+                // Row 1: macOS System Proxy (Zero password prompt via root flowtapd!)
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 7) {
+                            Text("接管系统代理")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.primaryText)
+                            if sysActive {
+                                Text("已接管")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(palette.green)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(palette.green.opacity(0.14)))
+                            }
+                        }
+                        Text("PAC 按需分流：仅受保护服务走 FlowTap，公司内网与普通网页直连零中转；退出自动恢复")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.mutedText)
+                    }
+
+                    Spacer()
+
+                    FlowTapToggle(
+                        isOn: Binding(
+                            get: { g?.systemProxy == true },
+                            set: { on in toggleSystemProxy(on) }
+                        ),
+                        palette: palette
+                    )
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                Rectangle().fill(palette.hairline).frame(height: 1)
+
+                // Row 2: Global Terminal Proxy Env (~/.zshrc)
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 7) {
+                            Text("接管终端环境")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.primaryText)
+                            if shellEnvEnabled {
+                                Text("已写入")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(palette.green)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(palette.green.opacity(0.14)))
+                            }
+                        }
+                        Text("终端运行 claude、codex、pi、agy 或任意脚本全自动按服务分流，普通请求原样透传")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.mutedText)
+                    }
+
+                    Spacer()
+
+                    FlowTapToggle(
+                        isOn: Binding(
+                            get: { shellEnvEnabled },
+                            set: { on in toggleShellEnv(on) }
+                        ),
+                        palette: palette
+                    )
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                if let notice = noticeText {
+                    Rectangle().fill(palette.hairline).frame(height: 1)
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(noticeIsError ? palette.red : palette.green)
+                            .frame(width: 6, height: 6)
+                        Text(notice)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(noticeIsError ? palette.red : palette.secondaryText)
+                            .lineLimit(2)
+                        Spacer(minLength: 6)
+                        if noticeShowSourceCopy {
+                            Button(copiedSourceCmd ? "已复制" : "复制 source ~/.zshrc") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString("source ~/.zshrc", forType: .string)
+                                copiedSourceCmd = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    copiedSourceCmd = false
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.blue)
+                        }
+                        Button {
+                            noticeText = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(palette.mutedText)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.cardBg))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
+        }
+    }
+
+    // MARK: - Collapsed Advanced Section
+
+    private var advancedSection: some View {
+        let g = guardStatus
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    showAdvanced.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: showAdvanced ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("高级设置")
+                        .font(.system(size: 12, weight: .medium))
+                    if !showAdvanced {
+                        Text("转发/透传/熔断统计 · 防 Clash 规则分流 · flowtap-lock 内核硬锁")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.mutedText.opacity(0.8))
+                    }
+                    Spacer()
+                }
+                .foregroundStyle(palette.mutedText)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showAdvanced {
+                VStack(alignment: .leading, spacing: 0) {
+                    // Stats + Internal Port
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("本地分流统计")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.primaryText)
+                            Text("防护转发 \(g?.forwardedCount ?? 0) 次 · 普通流量透传 \(g?.passthroughCount ?? 0) 次 · 熔断拦截 \(g?.blockedCount ?? 0) 次")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(palette.mutedText)
+                            if let bt = g?.lastBlockedTarget, !bt.isEmpty, let br = g?.lastBlockedReason, !br.isEmpty {
+                                Text("最近拦截：\(bt) · \(br)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(palette.red)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        HStack(spacing: 6) {
+                            Text("内部端口")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.mutedText)
+                            TextField("18900", text: $listenPortInput)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(palette.primaryText)
+                                .frame(width: 64)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4.5)
+                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(palette.subtleBg))
+                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(palette.hairline, lineWidth: 1))
+                                .onSubmit {
+                                    applyGuard(enabled: g?.enabled ?? false, countries: g?.allowedCountries ?? [], sysProxy: g?.systemProxy ?? false)
+                                }
+                        }
+                    }
+                    .padding(14)
+
+                    Rectangle().fill(palette.hairline).frame(height: 1)
+
+                    // Strict Mode Toggle (Block non-AI instead of passthrough)
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2.5) {
+                            Text("严格模式：拦截其他未配置域名")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.primaryText)
+                            Text("默认关闭（其他网页原样透传）；仅在需要彻底封锁其他域名时开启")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.mutedText)
+                        }
+                        Spacer()
+                        FlowTapToggle(
+                            isOn: Binding(
+                                get: { onlyAllowedHosts },
+                                set: { val in
+                                    onlyAllowedHosts = val
+                                    applyGuard(enabled: g?.enabled ?? false, countries: g?.allowedCountries ?? [], sysProxy: g?.systemProxy ?? false)
+                                }
+                            ),
+                            palette: palette
+                        )
+                    }
+                    .padding(14)
+
+                    Rectangle().fill(palette.hairline).frame(height: 1)
+
+                    // Optional CLI Kernel Hard-Lock (flowtap-lock)
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2.5) {
+                            Text("高敏命令内核硬锁（flowtap-lock）")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.primaryText)
+                            Text("对极度敏感的命令行可用 `flowtap-lock claude` 启动，在内核层物理阻断直连与本地 DNS")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.mutedText)
+                        }
+                        Spacer()
+                        Button {
+                            switch GuardLauncher.ensureCLIInstalled() {
+                            case .success(let p):
+                                cliInstalled = true
+                                noticeIsError = false
+                                noticeShowSourceCopy = false
+                                noticeText = "已安装 flowtap-lock 到 \(p)"
+                            case .failure(let err):
+                                noticeIsError = true
+                                noticeShowSourceCopy = false
+                                noticeText = err.localizedDescription
+                            }
+                        } label: {
+                            Text(cliInstalled ? "已安装" : "安装命令")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(cliInstalled ? palette.green : palette.blue)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill((cliInstalled ? palette.green : palette.blue).opacity(0.13)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(14)
+
+                    Rectangle().fill(palette.hairline).frame(height: 1)
+
+                    // Clash Dedicated Port Tip
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("防 Clash 规则模式分流成直连（推荐给干净节点开独立端口）")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(palette.primaryText)
+                            Spacer()
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(clashSnippet, forType: .string)
+                                copiedClashSnippet = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    copiedClashSnippet = false
+                                }
+                            } label: {
+                                Text(copiedClashSnippet ? "已复制" : "复制配置")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.blue)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Text(clashSnippet)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(palette.secondaryText)
+                            .textSelection(.enabled)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.subtleBg))
+                    }
+                    .padding(14)
+                }
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
+            }
+        }
+    }
+
+    // MARK: - Helpers & Actions
+
+    private var countryLockLabel: String {
+        if let locked = guardStatus?.allowedCountries.first, !locked.isEmpty {
+            return "锁定出口国家（\(CountryCatalog.chineseName(for: locked))），断线或变国家自动断网防漏"
+        }
+        if !upstreamCountryCode.isEmpty {
+            return "锁定当前出口国家（\(CountryCatalog.chineseName(for: upstreamCountryCode))），断线或漂移自动断网防漏"
+        }
+        return "断线自动断网防漏已默认开启（连上代理后可一键锁定国家）"
+    }
+
+    private func toggleMaster(_ on: Bool) {
+        let defaults = UserDefaults.standard
+        if on {
+            if upstreamInput.trimmingCharacters(in: .whitespaces).isEmpty {
+                if let first = detectedProxies.first {
+                    upstreamInput = first.address
+                }
+            }
+            let restoreSys = defaults.bool(forKey: "flowtap.guard.masterSavedSysProxy")
+            let restoreShell = defaults.bool(forKey: "flowtap.guard.masterSavedShellEnv")
+            let wantSys = (guardStatus?.systemProxy == true) || restoreSys
+            applyGuard(enabled: true, countries: guardStatus?.allowedCountries ?? [], sysProxy: wantSys)
+            if restoreShell && !GuardLauncher.isShellEnvEnabled {
+                if case .success = GuardLauncher.setShellEnvEnabled(true, listenPort: currentPort) {
+                    shellEnvEnabled = true
+                    cliInstalled = GuardLauncher.isCLIInstalled
+                }
+            }
+            defaults.set(false, forKey: "flowtap.guard.masterSavedSysProxy")
+            defaults.set(false, forKey: "flowtap.guard.masterSavedShellEnv")
+            noticeIsError = false
+            noticeShowSourceCopy = false
+            noticeText = "已开启代理防护（仅受保护 AI 服务走干净代理，其余直连不受影响）"
+        } else {
+            let wasSys = guardStatus?.systemProxy ?? false
+            let wasShell = GuardLauncher.isShellEnvEnabled
+            defaults.set(wasSys, forKey: "flowtap.guard.masterSavedSysProxy")
+            defaults.set(wasShell, forKey: "flowtap.guard.masterSavedShellEnv")
+            if wasShell {
+                _ = GuardLauncher.setShellEnvEnabled(false, listenPort: currentPort)
+                shellEnvEnabled = false
+            }
+            applyGuard(enabled: false, countries: guardStatus?.allowedCountries ?? [], sysProxy: false)
+            noticeIsError = false
+            noticeShowSourceCopy = false
+            noticeText = "已关闭代理防护并恢复系统代理与终端环境（已开终端自动直通不断网）"
+        }
+    }
+
+    private func saveUpstreamAndEnable() {
+        let trimmed = upstreamInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let countries = (trimmed == guardStatus?.upstreamAddr) ? (guardStatus?.allowedCountries ?? []) : []
+        applyGuard(enabled: true, countries: countries, sysProxy: guardStatus?.systemProxy ?? false)
+    }
+
+    private func toggleCurrentCountryLock() {
+        if isCountryLocked {
+            applyGuard(enabled: guardStatus?.enabled ?? true, countries: [], sysProxy: guardStatus?.systemProxy ?? false)
+        } else if !upstreamCountryCode.isEmpty {
+            applyGuard(enabled: guardStatus?.enabled ?? true, countries: [upstreamCountryCode], sysProxy: guardStatus?.systemProxy ?? false)
+        }
+    }
+
+    private func toggleSystemProxy(_ on: Bool) {
+        if on && upstreamInput.trimmingCharacters(in: .whitespaces).isEmpty {
+            if let first = detectedProxies.first {
+                upstreamInput = first.address
+            }
+        }
+        applyGuard(enabled: on ? true : (guardStatus?.enabled ?? false), countries: guardStatus?.allowedCountries ?? [], sysProxy: on)
+        noticeIsError = false
+        noticeShowSourceCopy = false
+        noticeText = on ? "已启用 PAC 按需分流（仅受保护服务走干净代理，公司内网与普通网页直连不经 FlowTap）" : "已恢复系统代理"
+    }
+
+    private func toggleShellEnv(_ on: Bool) {
+        switch GuardLauncher.setShellEnvEnabled(on, listenPort: currentPort) {
+        case .success:
+            shellEnvEnabled = on
+            cliInstalled = GuardLauncher.isCLIInstalled
+            if on && guardStatus?.enabled != true {
+                if upstreamInput.trimmingCharacters(in: .whitespaces).isEmpty, let first = detectedProxies.first {
+                    upstreamInput = first.address
+                }
+                if !upstreamInput.trimmingCharacters(in: .whitespaces).isEmpty {
+                    applyGuard(enabled: true, countries: guardStatus?.allowedCountries ?? [], sysProxy: guardStatus?.systemProxy ?? false)
+                }
+            }
+            noticeIsError = false
+            noticeShowSourceCopy = on
+            noticeText = on ? "已写入全局终端代理环境，新开终端即生效（当前终端可运行 source ~/.zshrc）" : "已从 ~/.zshrc 移除 FlowTap 终端代理配置"
+        case .failure(let err):
+            noticeIsError = true
+            noticeShowSourceCopy = false
+            noticeText = err.localizedDescription
+        }
+    }
+
+    private func applyGuard(enabled: Bool, countries: [String], sysProxy: Bool) {
+        let cfg = GuardConfig(
+            enabled: enabled,
+            listenPort: currentPort,
+            upstreamAddr: upstreamInput.trimmingCharacters(in: .whitespacesAndNewlines),
+            allowedCountries: countries,
+            failClosed: true,
+            onlyAllowedHosts: onlyAllowedHosts,
+            systemProxy: sysProxy
+        )
+        store.updateGuardConfig(cfg)
+    }
+
+    private func activeAlertMessage(for g: GuardStatus?) -> String? {
+        if let err = store.guardErrorMessage, !err.isEmpty { return err }
+        if let lErr = g?.listenError, !lErr.isEmpty { return "本地端口监听失败：\(lErr)" }
+        if let sErr = g?.systemProxyError, !sErr.isEmpty { return "系统代理设置失败：\(sErr)" }
+        if g?.enabled == true && g?.state == "tripped", let reason = g?.trippedReason, !reason.isEmpty {
+            return reason
+        }
+        return nil
+    }
+
+    private func syncFromStatus(force: Bool) {
+        guard let g = guardStatus else { return }
+        if force || !hasSyncedFromDaemon {
+            upstreamInput = g.upstreamAddr
+            listenPortInput = "\(g.parsedPort)"
+            onlyAllowedHosts = g.onlyAllowedHosts
+            hasSyncedFromDaemon = true
+        }
+    }
+}

@@ -30,6 +30,68 @@ struct ExitOverviewView: View {
 
                     Spacer()
 
+                    if let sinceText = store.formattedFlowSinceTime {
+                        HStack(spacing: 5) {
+                            Button {
+                                store.startFreshTimerFromNow()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(palette.blue)
+                                        .frame(width: 5, height: 5)
+                                    Text("\(sinceText) 起")
+                                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(palette.primaryText)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .help("已过滤 \(store.hiddenOlderFlowsCount) 条旧记录；点击重设为现在")
+
+                            Button {
+                                store.resetFlowTimerFilter()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(palette.mutedText)
+                                    .frame(width: 14, height: 14)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("恢复显示全部旧记录")
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(palette.blue.opacity(0.11))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(palette.blue.opacity(0.28), lineWidth: 1)
+                        )
+                    } else {
+                        Button {
+                            store.startFreshTimerFromNow()
+                        } label: {
+                            Text("重新计时")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(palette.primaryText)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(palette.subtleBg)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(palette.hairline, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("过滤掉当前之前的所有旧流量，从此刻重新统计一致性与直连次数")
+                    }
+
                     Button {
                         store.triggerProbeRefresh()
                     } label: {
@@ -143,7 +205,7 @@ struct ExitOverviewView: View {
                         // Observed Exit Breakdown Cards
                         VStack(alignment: .leading, spacing: 12) {
                             HStack {
-                                Text(store.selectedScopeID == "all" ? "出口分布（全部监听目标）" : "出口分布 · \(sum.scopeTitle)")
+                                Text(store.selectedScopeID == "all" ? "出口分布（全部服务）" : "出口分布 · \(sum.scopeTitle)")
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(palette.primaryText)
 

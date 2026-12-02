@@ -1,0 +1,220 @@
+import Foundation
+import Darwin
+
+/// Manages local proxy auto-detection (Guard setup only), global terminal proxy
+/// env block in `~/.zshrc`, and optional `flowtap-lock` CLI kernel-lock symlink.
+enum GuardLauncher {
+    private static let markerStart = "# >>> FlowTap Guard >>>"
+    private static let markerEnd = "# <<< FlowTap Guard <<<"
+
+    struct DetectedLocalProxy: Identifiable, Hashable, Sendable {
+        var id: String { address }
+        let address: String
+        let label: String
+    }
+
+    // MARK: - Local Proxy Port Auto-Detection (Used ONLY in Proxy Guard setup)
+
+    static func detectLocalProxies() async -> [DetectedLocalProxy] {
+        let candidates: [(port: UInt16, addr: String, label: String)] = [
+            (17890, "127.0.0.1:17890", "Clash 专属"),
+            (7897,  "127.0.0.1:7897",  "Clash Verge"),
+            (7890,  "127.0.0.1:7890",  "Clash"),
+            (6152,  "127.0.0.1:6152",  "Surge"),
+            (1087,  "127.0.0.1:1087",  "本地 HTTP"),
+            (1080,  "socks5://127.0.0.1:1080", "SOCKS5")
+        ]
+
+        return await withTaskGroup(of: (Int, DetectedLocalProxy?).self) { group in
+            for (idx, item) in candidates.enumerated() {
+                group.addTask {
+                    let open = isLoopbackPortOpen(port: item.port, timeoutMs: 120)
+                    return (idx, open ? DetectedLocalProxy(address: item.addr, label: item.label) : nil)
+                }
+            }
+            var found: [(Int, DetectedLocalProxy)] = []
+            for await (idx, proxy) in group {
+                if let proxy { found.append((idx, proxy)) }
+            }
+            return found.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+    }
+
+    private static func isLoopbackPortOpen(port: UInt16, timeoutMs: Int32) -> Bool {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let res = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if res == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let pr = Darwin.poll(&pfd, 1, timeoutMs)
+        guard pr > 0 else { return false }
+
+        var soErr: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len)
+        return soErr == 0
+    }
+
+    // MARK: - Global Shell Proxy Env (~/.zshrc) + Optional flowtap-lock Symlink
+
+    static var cliInstallURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/bin/flowtap-lock")
+    }
+
+    static var zshrcURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".zshrc")
+    }
+
+    static func bundledDaemonPath() -> String? {
+        let helper = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/flowtapd").path
+        if FileManager.default.isExecutableFile(atPath: helper) {
+            return helper
+        }
+        return nil
+    }
+
+    static var isCLIInstalled: Bool {
+        let linkPath = cliInstallURL.path
+        guard FileManager.default.isExecutableFile(atPath: linkPath) else { return false }
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: linkPath) else {
+            return true
+        }
+        if let bundled = bundledDaemonPath() {
+            return target == bundled
+        }
+        return FileManager.default.isExecutableFile(atPath: target)
+    }
+
+    static func ensureCLIInstalled() -> Result<String, Error> {
+        guard let daemon = bundledDaemonPath() else {
+            return .failure(NSError(domain: "FlowTap", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "未找到内置 flowtapd，请从 FlowTap.app 运行"
+            ]))
+        }
+        let fm = FileManager.default
+        let binDir = cliInstallURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: cliInstallURL.path) || (try? fm.attributesOfItem(atPath: cliInstallURL.path)) != nil {
+                try fm.removeItem(at: cliInstallURL)
+            }
+            try fm.createSymbolicLink(atPath: cliInstallURL.path, withDestinationPath: daemon)
+            return .success(cliInstallURL.path)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static var isShellEnvEnabled: Bool {
+        guard let block = managedShellBlock() else { return false }
+        return block.contains("HTTPS_PROXY=")
+    }
+
+    /// Automatically upgrades an older FlowTap managed block in `~/.zshrc` in-place
+    /// when compatibility exports change (e.g. removing `socks5h://`, adding `NODE_USE_ENV_PROXY=1`
+    /// and private LAN `NO_PROXY` CIDRs).
+    static func refreshShellEnvIfNeeded(listenPort: Int) {
+        guard let block = managedShellBlock(), block.contains("HTTPS_PROXY=") else { return }
+        if block.contains("socks5h://")
+            || !block.contains("NODE_USE_ENV_PROXY=1")
+            || !block.contains("https_proxy=")
+            || !block.contains("10.0.0.0/8") {
+            _ = setShellEnvEnabled(true, listenPort: listenPort)
+        }
+    }
+
+    private static func managedShellBlock() -> Substring? {
+        guard let content = try? String(contentsOf: zshrcURL, encoding: .utf8),
+              let startRange = content.range(of: markerStart),
+              let endRange = content.range(of: markerEnd),
+              startRange.upperBound < endRange.lowerBound else {
+            return nil
+        }
+        return content[startRange.upperBound..<endRange.lowerBound]
+    }
+
+    static func setShellEnvEnabled(_ enabled: Bool, listenPort: Int) -> Result<Void, Error> {
+        let existing = (try? String(contentsOf: zshrcURL, encoding: .utf8)) ?? ""
+        let stripped = stripManagedBlock(from: existing)
+
+        if !enabled {
+            do {
+                try stripped.write(to: zshrcURL, atomically: true, encoding: .utf8)
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }
+
+        _ = ensureCLIInstalled()
+
+        let port = (listenPort > 0 && listenPort <= 65535) ? listenPort : 18900
+        let noProxy = "localhost,127.0.0.1,::1,.local,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+        let block = """
+        \(markerStart)
+        export PATH="$HOME/.local/bin:$PATH"
+        export HTTP_PROXY="http://127.0.0.1:\(port)"
+        export HTTPS_PROXY="http://127.0.0.1:\(port)"
+        export ALL_PROXY="http://127.0.0.1:\(port)"
+        export NO_PROXY="\(noProxy)"
+        export http_proxy="http://127.0.0.1:\(port)"
+        export https_proxy="http://127.0.0.1:\(port)"
+        export all_proxy="http://127.0.0.1:\(port)"
+        export no_proxy="\(noProxy)"
+        export NODE_USE_ENV_PROXY=1
+        \(markerEnd)
+        """
+        let separator = stripped.isEmpty || stripped.hasSuffix("\n") ? "\n" : "\n\n"
+        let updated = stripped + (stripped.isEmpty ? "" : separator) + block + "\n"
+        do {
+            try updated.write(to: zshrcURL, atomically: true, encoding: .utf8)
+            return .success(())
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private static func stripManagedBlock(from content: String) -> String {
+        guard let startRange = content.range(of: markerStart),
+              let endRange = content.range(of: markerEnd),
+              startRange.lowerBound < endRange.lowerBound else {
+            return content
+        }
+        var upper = endRange.upperBound
+        while upper < content.endIndex && content[upper] == "\n" {
+            upper = content.index(after: upper)
+        }
+        var lower = startRange.lowerBound
+        while lower > content.startIndex {
+            let prev = content.index(before: lower)
+            if content[prev] == "\n" {
+                lower = prev
+            } else {
+                break
+            }
+        }
+        var copy = content
+        copy.removeSubrange(lower..<upper)
+        return copy.isEmpty ? "" : (copy.hasSuffix("\n") ? copy : copy + "\n")
+    }
+}

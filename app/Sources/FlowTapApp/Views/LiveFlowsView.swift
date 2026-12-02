@@ -9,6 +9,7 @@ struct LiveFlowsView: View {
     @State private var isIgnoreListOpen = false
     @State private var ignoreBtnFrame: CGRect = .zero
     @State private var hoveredID: String?
+    @State private var expandedGroupIDs: Set<String> = []
 
     var body: some View {
         let rows = store.filteredFlows
@@ -39,7 +40,13 @@ struct LiveFlowsView: View {
                         palette: palette
                     )
 
-                    Spacer(minLength: 8)
+                    UnifiedSegmentControl(
+                        items: FlowViewMode.allCases.map { ($0, $0.title, nil) },
+                        selection: $store.flowViewMode,
+                        palette: palette
+                    )
+
+                    Spacer(minLength: 6)
 
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
@@ -49,7 +56,7 @@ struct LiveFlowsView: View {
                             .textFieldStyle(.plain)
                             .font(.system(size: 12))
                             .foregroundStyle(palette.primaryText)
-                            .frame(width: 148)
+                            .frame(width: 132)
                         if !store.searchText.isEmpty {
                             Button {
                                 store.searchText = ""
@@ -109,6 +116,68 @@ struct LiveFlowsView: View {
                         )
                     }
 
+                    if let sinceText = store.formattedFlowSinceTime {
+                        HStack(spacing: 5) {
+                            Button {
+                                store.startFreshTimerFromNow()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(palette.blue)
+                                        .frame(width: 5, height: 5)
+                                    Text("\(sinceText) 起")
+                                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(palette.primaryText)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .help("已过滤 \(store.hiddenOlderFlowsCount) 条旧记录；点击重设为现在")
+
+                            Button {
+                                store.resetFlowTimerFilter()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(palette.mutedText)
+                                    .frame(width: 14, height: 14)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("恢复显示全部 \(store.hiddenOlderFlowsCount) 条旧记录")
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(palette.blue.opacity(0.11))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(palette.blue.opacity(0.28), lineWidth: 1)
+                        )
+                    } else {
+                        Button {
+                            store.startFreshTimerFromNow()
+                        } label: {
+                            Text("重新计时")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(palette.primaryText)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(palette.subtleBg)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(palette.hairline, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("过滤掉当前之前的所有旧记录，从此刻开始重新统计")
+                    }
+
                     Button {
                         store.exportFilteredFlowsCSV()
                     } label: {
@@ -136,12 +205,16 @@ struct LiveFlowsView: View {
                     .fill(palette.hairline)
                     .frame(height: 1)
 
-                // Column Headers
+                if store.flowViewMode == .summary {
+                    summaryContentView(rows: rows)
+                } else {
+                // Column Headers (Balanced widths: Provider + wider Process + flexible Target)
                 HStack(spacing: 12) {
-                    Text("时间").frame(width: 64, alignment: .leading)
-                    Text("进程").frame(width: 66, alignment: .leading)
-                    Text("访问目标").frame(minWidth: 150, maxWidth: .infinity, alignment: .leading)
-                    Text("出口 IP").frame(width: 196, alignment: .leading)
+                    Text("时间").frame(width: 60, alignment: .leading)
+                    Text("服务").frame(width: 64, alignment: .leading)
+                    Text("进程").frame(width: 124, alignment: .leading)
+                    Text("访问目标").frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
+                    Text("出口 IP").frame(width: 184, alignment: .leading)
                     Text("路径").frame(width: 44, alignment: .leading)
                     Text("流量").frame(width: 64, alignment: .trailing)
                 }
@@ -158,11 +231,26 @@ struct LiveFlowsView: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         if rows.isEmpty {
-                            Text("当前筛选下暂无连接记录")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(palette.mutedText)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 48)
+                            VStack(spacing: 10) {
+                                Text(store.flowSinceDate != nil
+                                     ? "已从 \(store.formattedFlowSinceTime ?? "") 重新计时，等待新流量"
+                                     : "当前筛选下暂无连接记录")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(palette.mutedText)
+
+                                if store.hiddenOlderFlowsCount > 0 {
+                                    Button {
+                                        store.resetFlowTimerFilter()
+                                    } label: {
+                                        Text("恢复 \(store.hiddenOlderFlowsCount) 条旧记录")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(palette.blue)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 48)
                         } else {
                             ForEach(Array(rows.enumerated()), id: \.element.id) { idx, flow in
                                 if idx > 0 {
@@ -174,6 +262,7 @@ struct LiveFlowsView: View {
                             }
                         }
                     }
+                }
                 }
 
                 // Instant Undo Toast right above Inspector Bar when a domain was just ignored
@@ -211,6 +300,7 @@ struct LiveFlowsView: View {
                     .transition(.opacity)
                 }
 
+                if store.flowViewMode == .detail {
                 Rectangle()
                     .fill(palette.hairline)
                     .frame(height: 1)
@@ -234,6 +324,27 @@ struct LiveFlowsView: View {
                             .truncationMode(.middle)
 
                         Spacer(minLength: 8)
+
+                        Button {
+                            store.startFreshTimerFrom(flow: item)
+                        } label: {
+                            Text("从此条起")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(palette.secondaryText)
+                                .fixedSize()
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(palette.triggerBg)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .strokeBorder(palette.hairline, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("过滤掉 \(item.formattedTime) 之前的旧记录，从这一条开始重新计时")
 
                         Button {
                             store.addIgnoredDomain(item.targetDomain)
@@ -270,6 +381,7 @@ struct LiveFlowsView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 9)
                 .background(palette.subtleBg)
+                }
             }
 
         .coordinateSpace(name: "flowsDropdownSpace")
@@ -377,6 +489,271 @@ struct LiveFlowsView: View {
         .shadow(color: Color.black.opacity(palette.isDark ? 0.52 : 0.14), radius: 18, x: 0, y: 10)
     }
 
+    // MARK: - Grouped Summary View (By Process / Target / Exit IP / Path)
+
+    @ViewBuilder
+    private func summaryContentView(rows: [FlowRecord]) -> some View {
+        let groups = store.groupedFlows
+        let totalBytes = rows.reduce(UInt64(0)) { $0 + $1.bytesTransferred }
+
+        VStack(spacing: 0) {
+            // Dimension Selector Bar
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    ForEach(FlowGroupDimension.allCases) { dim in
+                        let active = (store.flowGroupDimension == dim)
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                store.flowGroupDimension = dim
+                                expandedGroupIDs.removeAll()
+                            }
+                        } label: {
+                            Text(dim.title)
+                                .font(.system(size: 11.5, weight: active ? .medium : .regular))
+                                .foregroundStyle(active ? palette.primaryText : palette.mutedText)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(active ? palette.selectedRowBg : palette.subtleBg)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(active ? palette.triggerBorder : Color.clear, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Spacer()
+
+                Text("共 \(groups.count) 组 · \(rows.count) 条 · \(AppStore.formatByteCount(totalBytes))")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.mutedText)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 9)
+            .background(palette.subtleBg.opacity(0.5))
+
+            Rectangle().fill(palette.hairline).frame(height: 1)
+
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    if groups.isEmpty {
+                        VStack(spacing: 10) {
+                            Text(store.flowSinceDate != nil
+                                 ? "已从 \(store.formattedFlowSinceTime ?? "") 重新计时，等待新流量"
+                                 : "当前筛选下暂无可汇总的连接记录")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(palette.mutedText)
+
+                            if store.hiddenOlderFlowsCount > 0 {
+                                Button("恢复 \(store.hiddenOlderFlowsCount) 条旧记录") {
+                                    store.resetFlowTimerFilter()
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(palette.blue)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                    } else {
+                        ForEach(groups) { group in
+                            summaryGroupCard(group)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func summaryGroupCard(_ group: FlowGroupSummary) -> some View {
+        let isExpanded = expandedGroupIDs.contains(group.id)
+        let barColor: Color = group.hasDirect ? palette.red : (group.hasSplit ? palette.amber : palette.blue)
+
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    if isExpanded {
+                        expandedGroupIDs.remove(group.id)
+                    } else {
+                        expandedGroupIDs.insert(group.id)
+                    }
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 10) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.mutedText)
+                            .frame(width: 12)
+
+                        if store.flowGroupDimension == .exitIP {
+                            Flag43View(countryCode: group.primaryCountryCode, height: 15)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 8) {
+                                Text(group.title)
+                                    .font(.system(size: 13, weight: .semibold, design: store.flowGroupDimension == .exitIP ? .monospaced : .default))
+                                    .foregroundStyle(palette.primaryText)
+                                    .lineLimit(1)
+
+                                if group.hasDirect {
+                                    Text("含直连")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(palette.red)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(palette.red.opacity(0.14)))
+                                } else if group.uniqueExitCount > 1 {
+                                    Text("\(group.uniqueExitCount) 出口分叉")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(palette.amber)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(palette.amber.opacity(0.14)))
+                                }
+                            }
+
+                            Text(group.subtitle)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.mutedText)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 10)
+
+                        if store.flowGroupDimension != .exitIP {
+                            HStack(spacing: 6) {
+                                Flag43View(countryCode: group.primaryCountryCode, height: 12)
+                                Text(group.primaryExitIP)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(group.hasDirect ? palette.red : (group.hasSplit ? palette.amber : palette.secondaryText))
+                            }
+                        }
+
+                        Text("\(group.flowCount) 次 · \(group.percentage)%")
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.primaryText)
+                            .frame(width: 92, alignment: .trailing)
+
+                        Text(group.formattedBytes)
+                            .font(.system(size: 12, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.mutedText)
+                            .frame(width: 68, alignment: .trailing)
+
+                        Text(group.latestTime)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.mutedText)
+                            .frame(width: 58, alignment: .trailing)
+                    }
+
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(palette.subtleBg)
+                            Capsule()
+                                .fill(barColor)
+                                .frame(width: max(6, geo.size.width * CGFloat(group.percentage) / 100.0))
+                        }
+                    }
+                    .frame(height: 4)
+                    .padding(.leading, 22)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Rectangle().fill(palette.hairline).frame(height: 1)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(group.subItems.enumerated()), id: \.element.id) { idx, sub in
+                        if idx > 0 {
+                            Rectangle().fill(palette.hairline.opacity(0.6)).frame(height: 1)
+                        }
+                        HStack(spacing: 10) {
+                            Text(sub.label)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(palette.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                            Spacer(minLength: 8)
+
+                            HStack(spacing: 6) {
+                                Flag43View(countryCode: sub.exitCountryCode, height: 11)
+                                Text("\(sub.exitIP) \(sub.exitCountryName)")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(sub.isAlert ? palette.red : (sub.isSplit ? palette.amber : palette.primaryText))
+                            }
+
+                            Text(sub.pathKind.label)
+                                .font(.system(size: 11, weight: sub.isAlert ? .medium : .regular))
+                                .foregroundStyle(sub.isAlert ? palette.red : palette.mutedText)
+                                .frame(width: 34, alignment: .leading)
+
+                            Text("\(sub.count) 次")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(palette.mutedText)
+                                .frame(width: 44, alignment: .trailing)
+
+                            Text(sub.formattedBytes)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(palette.mutedText)
+                                .frame(width: 62, alignment: .trailing)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                    }
+
+                    if group.drillSearch != nil || group.drillPathFilter != nil {
+                        Rectangle().fill(palette.hairline.opacity(0.6)).frame(height: 1)
+                        HStack {
+                            Spacer()
+                            Button {
+                                if let q = group.drillSearch {
+                                    store.searchText = q
+                                }
+                                if let pf = group.drillPathFilter {
+                                    store.flowFilter = pf
+                                }
+                                store.flowViewMode = .detail
+                            } label: {
+                                Text("查看对应明细 →")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.blue)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
+                    }
+                }
+                .background(palette.subtleBg.opacity(0.45))
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(palette.cardBg))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(group.hasDirect ? palette.red.opacity(0.30) : (group.hasSplit ? palette.amber.opacity(0.30) : palette.cardBorder), lineWidth: 1)
+        )
+    }
+
     @ViewBuilder
     private func flowRow(flow: FlowRecord, heroCC: String, isSelected: Bool) -> some View {
         let isDirect = (flow.pathKind == .direct)
@@ -388,20 +765,27 @@ struct LiveFlowsView: View {
                 .font(.system(size: 12, design: .monospaced))
                 .monospacedDigit()
                 .foregroundStyle(palette.mutedText)
+                .frame(width: 60, alignment: .leading)
+
+            Text(store.providerName(for: flow.appRuleID))
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(palette.secondaryText)
+                .lineLimit(1)
                 .frame(width: 64, alignment: .leading)
 
             Text(flow.processName)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(palette.primaryText)
                 .lineLimit(1)
-                .frame(width: 66, alignment: .leading)
+                .truncationMode(.tail)
+                .frame(width: 124, alignment: .leading)
 
             Text(flow.targetDomain)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(palette.primaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .frame(minWidth: 150, maxWidth: .infinity, alignment: .leading)
+                .frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 7) {
                 Flag43View(countryCode: flow.exitCountryCode, height: 13)
@@ -415,7 +799,7 @@ struct LiveFlowsView: View {
                     .foregroundStyle(isDirect ? palette.red : palette.mutedText)
                     .lineLimit(1)
             }
-            .frame(width: 196, alignment: .leading)
+            .frame(width: 184, alignment: .leading)
 
             Text(flow.pathKind.label)
                 .font(.system(size: 12, weight: isDirect ? .medium : .regular))
@@ -436,6 +820,9 @@ struct LiveFlowsView: View {
             store.selectedFlowID = flow.id
         }
         .contextMenu {
+            Button("从此条开始计时（过滤更早记录）") {
+                store.startFreshTimerFrom(flow: flow)
+            }
             Button("忽略此域名（\(flow.targetDomain)）") {
                 store.addIgnoredDomain(flow.targetDomain)
             }

@@ -20,7 +20,11 @@ struct DashboardWindowView: View {
                     sidebarItem(.exit)
                     sidebarItem(.flows, trailing: "\(store.currentSummary.totalFlows)")
                     sidebarItem(.rules, trailing: "\(store.totalRulesCount)")
-                    sidebarItem(.proxy, trailing: "P2", dimmedTrailing: true)
+                    sidebarItem(
+                        .proxy,
+                        trailing: guardSidebarBadge.text,
+                        dimmedTrailing: guardSidebarBadge.dimmed
+                    )
                 }
                 .padding(.top, 46)
                 .padding(.horizontal, 12)
@@ -135,7 +139,7 @@ struct DashboardWindowView: View {
                 case .rules:
                     RulesConfigView(store: store, palette: palette)
                 case .proxy:
-                    ProxyPlaceholderView(palette: palette)
+                    ProxyGuardView(store: store, palette: palette)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -144,6 +148,23 @@ struct DashboardWindowView: View {
         .background(palette.windowBg)
         .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(store.appearance.colorScheme)
+    }
+
+    private var guardSidebarBadge: (text: String?, dimmed: Bool) {
+        guard let g = store.guardStatus, g.enabled else {
+            return ("关", true)
+        }
+        switch g.state {
+        case "ready":
+            let cc = g.upstreamExit.countryCode
+            return (cc.isEmpty ? "锁" : cc, false)
+        case "tripped":
+            return ("断", false)
+        case "probing":
+            return ("…", true)
+        default:
+            return ("待配", true)
+        }
     }
 
     @ViewBuilder

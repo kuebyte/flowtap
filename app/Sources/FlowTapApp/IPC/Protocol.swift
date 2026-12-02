@@ -64,67 +64,46 @@ struct FlowRecord: Identifiable, Codable, Hashable, Sendable {
     }()
 }
 
-enum AppMatchKind: String, Codable, Sendable {
-    case bundlePath
-    case commandKeyword
-    case domainOnly
-}
-
-struct MonitoredAppRule: Identifiable, Codable, Hashable, Sendable {
+struct AIProvider: Identifiable, Codable, Hashable, Sendable {
     let id: String
     var name: String
-    var matchKind: AppMatchKind
-    var pattern: String
-    var includeChildren: Bool
-    var onlyMatchedDomains: Bool
+    var domains: [String]
     var enabled: Bool
+    var guardEnabled: Bool
+    var upstreamAddr: String?
 
     init(
         id: String,
         name: String,
-        matchKind: AppMatchKind,
-        pattern: String,
-        includeChildren: Bool,
-        onlyMatchedDomains: Bool = false,
-        enabled: Bool
+        domains: [String],
+        enabled: Bool = true,
+        guardEnabled: Bool = true,
+        upstreamAddr: String? = nil
     ) {
         self.id = id
         self.name = name
-        self.matchKind = matchKind
-        self.pattern = pattern
-        self.includeChildren = includeChildren
-        self.onlyMatchedDomains = onlyMatchedDomains
+        self.domains = domains
         self.enabled = enabled
+        self.guardEnabled = guardEnabled
+        self.upstreamAddr = upstreamAddr
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, matchKind, pattern, includeChildren, onlyMatchedDomains, enabled
+        case id, name, domains, enabled, guardEnabled, upstreamAddr
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
-        matchKind = try c.decode(AppMatchKind.self, forKey: .matchKind)
-        pattern = try c.decode(String.self, forKey: .pattern)
-        includeChildren = try c.decodeIfPresent(Bool.self, forKey: .includeChildren) ?? true
-        onlyMatchedDomains = try c.decodeIfPresent(Bool.self, forKey: .onlyMatchedDomains) ?? (matchKind == .domainOnly)
+        domains = try c.decodeIfPresent([String].self, forKey: .domains) ?? []
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        guardEnabled = try c.decodeIfPresent(Bool.self, forKey: .guardEnabled) ?? true
+        upstreamAddr = try c.decodeIfPresent(String.self, forKey: .upstreamAddr)
     }
 
-    var isDomainScoped: Bool {
-        matchKind == .domainOnly || onlyMatchedDomains
-    }
-
-    var subtitle: String {
-        switch matchKind {
-        case .bundlePath:
-            return pattern
-        case .commandKeyword:
-            return includeChildren ? "\(pattern) · 含子进程" : pattern
-        case .domainOnly:
-            return pattern
-        }
+    var trimmedUpstream: String {
+        (upstreamAddr ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -200,20 +179,84 @@ struct ProbeSnapshot: Codable, Equatable, Sendable {
     let clashActive: Bool
 }
 
+struct GuardConfig: Codable, Equatable, Sendable {
+    var enabled: Bool
+    var listenPort: Int
+    var upstreamAddr: String
+    var allowedCountries: [String]
+    var failClosed: Bool
+    var onlyAllowedHosts: Bool
+    var systemProxy: Bool
+
+    static let defaultValue = GuardConfig(
+        enabled: false,
+        listenPort: 18900,
+        upstreamAddr: "",
+        allowedCountries: [],
+        failClosed: true,
+        onlyAllowedHosts: false,
+        systemProxy: false
+    )
+}
+
+struct GuardStatus: Codable, Equatable, Sendable {
+    let enabled: Bool
+    let listening: Bool
+    let listenAddr: String
+    let listenError: String?
+    let upstreamAddr: String
+    let allowedCountries: [String]
+    let failClosed: Bool
+    let onlyAllowedHosts: Bool
+    let systemProxy: Bool?
+    let systemProxyActive: Bool?
+    let systemProxyError: String?
+    let healthy: Bool
+    let state: String
+    let trippedReason: String?
+    let upstreamExit: ProbeExitInfo
+    let providerExits: [String: ProbeExitInfo]?
+    let forwardedCount: UInt64
+    let passthroughCount: UInt64?
+    let blockedCount: UInt64
+    let lastBlockedTarget: String?
+    let lastBlockedReason: String?
+
+    var parsedPort: Int {
+        if let lastColon = listenAddr.lastIndex(of: ":"),
+           let p = Int(listenAddr[listenAddr.index(after: lastColon)...]),
+           p > 0 {
+            return p
+        }
+        return 18900
+    }
+}
+
 struct DaemonStatusPayload: Codable, Equatable, Sendable {
     let monitoring: Bool
     let geoipReady: Bool
     let captureError: String?
     let probe: ProbeSnapshot
+    let guardStatus: GuardStatus?
+
+    enum CodingKeys: String, CodingKey {
+        case monitoring, geoipReady, captureError, probe
+        case guardStatus = "guard"
+    }
 }
 
 struct IPCRequest: Codable, Sendable {
     let id: String
     let method: String
     var enabled: Bool? = nil
-    var appRules: [MonitoredAppRule]? = nil
-    var domainRules: [DomainRule]? = nil
+    var providers: [AIProvider]? = nil
     var ignoredDomains: [DomainRule]? = nil
+    var guardConfig: GuardConfig? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, method, enabled, providers, ignoredDomains
+        case guardConfig = "guard"
+    }
 }
 
 struct IPCEvent: Codable, Sendable {
@@ -224,8 +267,7 @@ struct IPCEvent: Codable, Sendable {
     let status: DaemonStatusPayload?
     let flow: FlowRecord?
     let flows: [FlowRecord]?
-    let appRules: [MonitoredAppRule]?
-    let domainRules: [DomainRule]?
+    let providers: [AIProvider]?
     let ignoredDomains: [DomainRule]?
 }
 

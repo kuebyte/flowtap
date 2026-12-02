@@ -71,6 +71,64 @@ final class DaemonClient: @unchecked Sendable {
         }
     }
 
+    /// Sends a single IPC request over a dedicated short-lived Unix socket and waits
+    /// synchronously for its matching `ack` (used on App quit so macOS PAC & Guard state
+    /// finish cleaning up before the process exits).
+    @discardableResult
+    func sendSync(_ req: IPCRequest, timeoutMs: Int32 = 1500) -> Bool {
+        let encoder = IPCJSONCodec.makeEncoder()
+        guard var data = try? encoder.encode(req) else { return false }
+        data.append(0x0A)
+
+        let sock = connectUnixSocket(path: socketPath)
+        guard sock >= 0 else { return false }
+        defer { Darwin.close(sock) }
+
+        var sentOK = true
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else {
+                sentOK = false
+                return
+            }
+            var remaining = rawBuf.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.send(sock, base.advanced(by: offset), remaining, 0)
+                if written <= 0 {
+                    sentOK = false
+                    break
+                }
+                offset += written
+                remaining -= written
+            }
+        }
+        guard sentOK else { return false }
+
+        let decoder = IPCJSONCodec.makeDecoder()
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        while Date() < deadline {
+            let remMs = Int32(max(10, deadline.timeIntervalSinceNow * 1000.0))
+            var pfd = pollfd(fd: sock, events: Int16(POLLIN), revents: 0)
+            let pr = Darwin.poll(&pfd, 1, remMs)
+            if pr <= 0 { break }
+            let n = Darwin.read(sock, &chunk, chunk.count)
+            if n <= 0 { break }
+            buffer.append(chunk, count: n)
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let line = buffer.subdata(in: 0..<nl)
+                buffer.removeSubrange(0...nl)
+                if let ev = try? decoder.decode(IPCEvent.self, from: line),
+                   ev.type == "ack",
+                   ev.id == req.id {
+                    return ev.ok ?? true
+                }
+            }
+        }
+        return false
+    }
+
     private func runLoop() {
         let decoder = IPCJSONCodec.makeDecoder()
         while !isStopped() {

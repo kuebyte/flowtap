@@ -70,6 +70,28 @@ struct MenuBarPopoverView: View {
                                 .foregroundStyle(palette.green)
                         }
 
+                        if store.flowSinceDate != nil {
+                            Button {
+                                store.resetFlowTimerFilter()
+                            } label: {
+                                Text("恢复")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(palette.blue)
+                            }
+                            .buttonStyle(.plain)
+                            .help("恢复显示 \(store.formattedFlowSinceTime ?? "") 之前的旧记录")
+                        } else if sum.totalFlows > 0 {
+                            Button {
+                                store.startFreshTimerFromNow()
+                            } label: {
+                                Text("清零")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(palette.mutedText)
+                            }
+                            .buttonStyle(.plain)
+                            .help("从此刻重新计时，过滤旧流量")
+                        }
+
                         Button {
                             store.triggerProbeRefresh()
                         } label: {

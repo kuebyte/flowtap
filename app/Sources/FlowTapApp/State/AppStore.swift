@@ -14,7 +14,7 @@ enum DashboardTab: String, CaseIterable, Identifiable {
         case .exit: return "出口 IP"
         case .flows: return "实时流量"
         case .rules: return "监听目标"
-        case .proxy: return "住宅代理"
+        case .proxy: return "代理防护"
         }
     }
 }
@@ -31,6 +31,77 @@ enum FlowPathFilter: String, CaseIterable, Identifiable {
         case .proxy: return "代理"
         case .direct: return "仅直连"
         }
+    }
+}
+
+enum FlowViewMode: String, CaseIterable, Identifiable {
+    case detail
+    case summary
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .detail: return "明细"
+        case .summary: return "汇总"
+        }
+    }
+}
+
+enum FlowGroupDimension: String, CaseIterable, Identifiable {
+    case process
+    case target
+    case exitIP
+    case path
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .process: return "按进程"
+        case .target: return "按访问目标"
+        case .exitIP: return "按出口 IP"
+        case .path: return "按路径"
+        }
+    }
+}
+
+struct FlowGroupSubItem: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let exitIP: String
+    let exitCountryCode: String
+    let exitCountryName: String
+    let pathKind: RoutePathKind
+    let count: Int
+    let bytes: UInt64
+    let latestTime: String
+    let isAlert: Bool
+    let isSplit: Bool
+
+    var formattedBytes: String {
+        AppStore.formatByteCount(bytes)
+    }
+}
+
+struct FlowGroupSummary: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let primaryExitIP: String
+    let primaryCountryCode: String
+    let primaryCountryName: String
+    let uniqueExitCount: Int
+    let hasDirect: Bool
+    let hasSplit: Bool
+    let flowCount: Int
+    let percentage: Int
+    let totalBytes: UInt64
+    let latestTime: String
+    let drillSearch: String?
+    let drillPathFilter: FlowPathFilter?
+    let subItems: [FlowGroupSubItem]
+
+    var formattedBytes: String {
+        AppStore.formatByteCount(totalBytes)
     }
 }
 
@@ -60,14 +131,32 @@ final class AppStore {
     var isProbing: Bool = false
     var probeToast: String? = nil
 
+    // Proxy Guard (Phase 2: Fail-Closed Gateway + Kernel Lock)
+    var isProbingGuard: Bool = false
+    var guardToast: String? = nil
+    var guardErrorMessage: String? = nil
+    private var pendingGuardRequestID: String? = nil
+    private var didHandleLaunchRestore: Bool = false
+
+    private enum PersistKey {
+        static let restoreGuardOnLaunch = "flowtap.guard.restoreOnLaunch"
+        static let restoreSystemProxy = "flowtap.guard.restoreSystemProxy"
+        static let restoreShellEnv = "flowtap.guard.restoreShellEnv"
+    }
+
     // Navigation & Filtering
     var activeTab: DashboardTab = .exit
     var selectedScopeID: String = "all" {
         didSet { onMenuBarStateDidChange?() }
     }
     var flowFilter: FlowPathFilter = .all
+    var flowViewMode: FlowViewMode = .detail
+    var flowGroupDimension: FlowGroupDimension = .process
     var searchText: String = ""
     var selectedFlowID: String?
+    var flowSinceDate: Date? = nil {
+        didSet { onMenuBarStateDidChange?() }
+    }
 
     // Appearance & Display Preferences
     var uiStyle: UIStyle = .appleNative
@@ -78,9 +167,8 @@ final class AppStore {
         didSet { onMenuBarStateDidChange?() }
     }
 
-    // Monitored Rules & Captured Flows
-    var appRules: [MonitoredAppRule] = []
-    var domainRules: [DomainRule] = []
+    // AI Providers (Unified isolation unit for monitoring & proxy guard) + Ignored Domains
+    var providers: [AIProvider] = []
     var ignoredDomains: [DomainRule] = []
     var flows: [FlowRecord] = []
 
@@ -126,6 +214,47 @@ final class AppStore {
     }
 
     func shutdown() {
+        let defaults = UserDefaults.standard
+        let currentGuard = liveStatus?.guardStatus
+        let wasGuardEnabled = currentGuard?.enabled ?? false
+        let wasSystemProxy = currentGuard?.systemProxy ?? false
+        let wasShellEnv = GuardLauncher.isShellEnvEnabled
+        let port = currentGuard?.parsedPort ?? 18900
+
+        // Remember active protection switches so reopening FlowTap.app restores them seamlessly,
+        // while quitting leaves macOS PAC and ~/.zshrc 100% clean (and 18900 enters silent passthrough).
+        if wasGuardEnabled || wasShellEnv {
+            defaults.set(wasGuardEnabled, forKey: PersistKey.restoreGuardOnLaunch)
+            defaults.set(wasSystemProxy, forKey: PersistKey.restoreSystemProxy)
+            defaults.set(wasShellEnv, forKey: PersistKey.restoreShellEnv)
+        } else {
+            defaults.set(false, forKey: PersistKey.restoreGuardOnLaunch)
+            defaults.set(false, forKey: PersistKey.restoreSystemProxy)
+            defaults.set(false, forKey: PersistKey.restoreShellEnv)
+        }
+
+        if wasShellEnv {
+            _ = GuardLauncher.setShellEnvEnabled(false, listenPort: port)
+        }
+
+        if wasGuardEnabled, let g = currentGuard {
+            let offCfg = GuardConfig(
+                enabled: false,
+                listenPort: g.parsedPort,
+                upstreamAddr: g.upstreamAddr,
+                allowedCountries: g.allowedCountries,
+                failClosed: g.failClosed,
+                onlyAllowedHosts: g.onlyAllowedHosts,
+                systemProxy: false
+            )
+            let req = IPCRequest(
+                id: "shutdown-" + UUID().uuidString,
+                method: "update_guard",
+                guardConfig: offCfg
+            )
+            _ = daemonClient.sendSync(req, timeoutMs: 1800)
+        }
+
         daemonClient.stop()
     }
 
@@ -138,11 +267,8 @@ final class AppStore {
             if let st = ev.status {
                 applyDaemonStatus(st)
             }
-            if let liveApps = ev.appRules {
-                appRules = liveApps
-            }
-            if let liveDomains = ev.domainRules {
-                domainRules = liveDomains
+            if let liveProviders = ev.providers {
+                providers = liveProviders
             }
             if let liveIgnored = ev.ignoredDomains {
                 ignoredDomains = liveIgnored
@@ -177,6 +303,16 @@ final class AppStore {
             }
             onMenuBarStateDidChange?()
 
+        case "ack":
+            if let id = ev.id, id == pendingGuardRequestID {
+                pendingGuardRequestID = nil
+                if ev.ok == false {
+                    guardErrorMessage = ev.error ?? "更新防护配置失败"
+                } else {
+                    guardErrorMessage = nil
+                }
+            }
+
         default:
             break
         }
@@ -184,6 +320,41 @@ final class AppStore {
 
     private func applyDaemonStatus(_ st: DaemonStatusPayload) {
         liveStatus = st
+        if !didHandleLaunchRestore {
+            didHandleLaunchRestore = true
+            let defaults = UserDefaults.standard
+            let port = st.guardStatus?.parsedPort ?? 18900
+            let shouldRestoreGuard = defaults.bool(forKey: PersistKey.restoreGuardOnLaunch)
+            let shouldRestoreSysProxy = defaults.bool(forKey: PersistKey.restoreSystemProxy)
+            let shouldRestoreShell = defaults.bool(forKey: PersistKey.restoreShellEnv)
+
+            if shouldRestoreGuard || shouldRestoreShell {
+                defaults.set(false, forKey: PersistKey.restoreGuardOnLaunch)
+                defaults.set(false, forKey: PersistKey.restoreSystemProxy)
+                defaults.set(false, forKey: PersistKey.restoreShellEnv)
+
+                if shouldRestoreShell {
+                    _ = GuardLauncher.setShellEnvEnabled(true, listenPort: port)
+                }
+                if shouldRestoreGuard,
+                   let g = st.guardStatus,
+                   !g.enabled,
+                   !g.upstreamAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let onCfg = GuardConfig(
+                        enabled: true,
+                        listenPort: g.parsedPort,
+                        upstreamAddr: g.upstreamAddr,
+                        allowedCountries: g.allowedCountries,
+                        failClosed: g.failClosed,
+                        onlyAllowedHosts: g.onlyAllowedHosts,
+                        systemProxy: shouldRestoreSysProxy
+                    )
+                    updateGuardConfig(onCfg)
+                }
+            } else {
+                GuardLauncher.refreshShellEnvIfNeeded(listenPort: port)
+            }
+        }
         if let capErr = st.captureError, !capErr.isEmpty {
             daemonErrorMessage = capErr
         } else {
@@ -198,6 +369,14 @@ final class AppStore {
             Task {
                 try? await Task.sleep(for: .milliseconds(1200))
                 if !self.isProbing { self.probeToast = nil }
+            }
+        }
+        if isProbingGuard {
+            isProbingGuard = false
+            guardToast = "已校验"
+            Task {
+                try? await Task.sleep(for: .milliseconds(1400))
+                if !self.isProbingGuard { self.guardToast = nil }
             }
         }
     }
@@ -217,7 +396,7 @@ final class AppStore {
         opts.append(
             ScopeDropdownOption(
                 id: "all",
-                label: "全部监听目标",
+                label: "全部服务",
                 shortMeta: allMeta,
                 dotColor: allSum.directCount > 0 ? palette.red : (allSum.uniqueExitCount > 1 ? palette.amber : palette.green),
                 isAlert: allSum.directCount > 0
@@ -226,16 +405,15 @@ final class AppStore {
 
         var listedIDs = Set<String>(["all"])
 
-        for rule in appRules where rule.enabled {
-            listedIDs.insert(rule.id)
-            opts.append(makeScopeOption(id: rule.id, name: rule.name, palette: palette))
+        for provider in providers where provider.enabled {
+            listedIDs.insert(provider.id)
+            opts.append(makeScopeOption(id: provider.id, name: provider.name, palette: palette))
         }
 
-        // Also surface any dynamic domain-matched apps (e.g., "domain:safari" or "domain:curl")
-        for f in flows where !listedIDs.contains(f.appRuleID) {
+        // Fallback for any historical flow carrying an unlisted provider ID
+        for f in activeFlows where !listedIDs.contains(f.appRuleID) && !f.appRuleID.isEmpty {
             listedIDs.insert(f.appRuleID)
-            let label = f.appRuleID.hasPrefix("domain:") ? "\(f.processName)（域名命中）" : f.processName
-            opts.append(makeScopeOption(id: f.appRuleID, name: label, palette: palette))
+            opts.append(makeScopeOption(id: f.appRuleID, name: f.appRuleID, palette: palette))
         }
         return opts
     }
@@ -275,9 +453,8 @@ final class AppStore {
     func summary(for scopeID: String) -> ScopeExitSummary {
         let scoped = flowsForScope(scopeID)
         let scopeTitle: String = {
-            if scopeID == "all" { return "全部监听目标" }
-            if let r = appRules.first(where: { $0.id == scopeID }) { return r.name }
-            if let f = flows.first(where: { $0.appRuleID == scopeID }) { return "\(f.processName)（域名命中）" }
+            if scopeID == "all" { return "全部服务" }
+            if let p = providers.first(where: { $0.id == scopeID }) { return p.name }
             return scopeID
         }()
 
@@ -374,7 +551,7 @@ final class AppStore {
         let directCount = directRecords.count
         let leakSample = directRecords.first
 
-        let globalMainCC = flows.first(where: { $0.pathKind != .direct })?.exitCountryCode ?? primarySample.exitCountryCode
+        let globalMainCC = activeFlows.first(where: { $0.pathKind != .direct })?.exitCountryCode ?? primarySample.exitCountryCode
 
         let distribution: [ExitDistributionItem] = sortedGroups.map { group in
             let s = group.first!
@@ -448,9 +625,46 @@ final class AppStore {
         )
     }
 
+    var activeFlows: [FlowRecord] {
+        guard let since = flowSinceDate else { return flows }
+        return flows.filter { $0.timestamp >= since }
+    }
+
+    var hiddenOlderFlowsCount: Int {
+        max(0, flows.count - activeFlows.count)
+    }
+
+    var formattedFlowSinceTime: String? {
+        guard let since = flowSinceDate else { return nil }
+        return Self.sinceTimeFormatter.string(from: since)
+    }
+
+    private static let sinceTimeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df
+    }()
+
+    func startFreshTimerFromNow() {
+        flowSinceDate = Date()
+        selectedFlowID = filteredFlows.first?.id
+    }
+
+    func startFreshTimerFrom(flow: FlowRecord) {
+        flowSinceDate = flow.timestamp
+        selectedFlowID = flow.id
+    }
+
+    func resetFlowTimerFilter() {
+        flowSinceDate = nil
+        if selectedFlowID == nil {
+            selectedFlowID = filteredFlows.first?.id
+        }
+    }
+
     func flowsForScope(_ scopeID: String) -> [FlowRecord] {
-        if scopeID == "all" { return flows }
-        return flows.filter { $0.appRuleID == scopeID }
+        if scopeID == "all" { return activeFlows }
+        return activeFlows.filter { $0.appRuleID == scopeID }
     }
 
     var filteredFlows: [FlowRecord] {
@@ -462,11 +676,171 @@ final class AppStore {
             case .direct: if f.pathKind != .direct { return false }
             }
             if !q.isEmpty {
-                let hay = "\(f.processName) \(f.targetDomain) \(f.exitIP) \(f.exitCountryName) \(f.targetIP)".lowercased()
+                let hay = "\(f.processName) \(f.targetDomain) \(f.exitIP) \(f.exitCountryName) \(f.targetIP) \(providerName(for: f.appRuleID))".lowercased()
                 if !hay.contains(q) { return false }
             }
             return true
         }
+    }
+
+    var groupedFlows: [FlowGroupSummary] {
+        let source = filteredFlows
+        guard !source.isEmpty else { return [] }
+        let total = source.count
+        let heroCC = currentSummary.heroCountryCode
+
+        let buckets = Dictionary(grouping: source) { f -> String in
+            switch flowGroupDimension {
+            case .process: return f.processName
+            case .target:  return f.targetDomain
+            case .exitIP:  return f.exitIP
+            case .path:    return f.pathKind.rawValue
+            }
+        }
+
+        let summaries: [FlowGroupSummary] = buckets.map { key, items in
+            let sortedItems = items.sorted { $0.timestamp > $1.timestamp }
+            let newest = sortedItems.first!
+            let totalBytes = items.reduce(UInt64(0)) { $0 + $1.bytesTransferred }
+            let pct = max(1, Int((Double(items.count) / Double(total) * 100.0).rounded()))
+
+            // Primary exit IP inside this group (most frequent)
+            let exitCounts = Dictionary(grouping: items, by: \.exitIP)
+            let primaryExitItems = exitCounts.values.max { lhs, rhs in
+                if lhs.count != rhs.count { return lhs.count < rhs.count }
+                return (lhs.first?.timestamp ?? .distantPast) < (rhs.first?.timestamp ?? .distantPast)
+            } ?? items
+            let primaryExitSample = primaryExitItems.first!
+            let uniqueExitCount = exitCounts.count
+            let hasDirect = items.contains { $0.pathKind == .direct }
+            let hasSplit = uniqueExitCount > 1 || items.contains { $0.pathKind != .direct && $0.exitCountryCode != heroCC }
+
+            let title: String
+            let subtitle: String
+            let drillSearch: String?
+            let drillPathFilter: FlowPathFilter?
+
+            let providerNames = Array(NSOrderedSet(array: sortedItems.map { providerName(for: $0.appRuleID) })) as? [String] ?? []
+            let providerStr = providerNames.prefix(2).joined(separator: " / ")
+
+            switch flowGroupDimension {
+            case .process:
+                title = key
+                let targetCount = Set(items.map(\.targetDomain)).count
+                let pidCount = Set(items.map(\.pid)).count
+                subtitle = "\(providerStr) · \(targetCount) 个目标 · \(pidCount) 个 PID"
+                drillSearch = key
+                drillPathFilter = nil
+
+            case .target:
+                title = key
+                let procs = Array(NSOrderedSet(array: sortedItems.map(\.processName))) as? [String] ?? []
+                let procPreview = procs.prefix(3).joined(separator: ", ") + (procs.count > 3 ? " 等 \(procs.count) 个进程" : "")
+                subtitle = "\(providerStr) · \(procPreview)"
+                drillSearch = key
+                drillPathFilter = nil
+
+            case .exitIP:
+                title = key
+                let procs = Array(NSOrderedSet(array: sortedItems.map(\.processName))) as? [String] ?? []
+                let targetCount = Set(items.map(\.targetDomain)).count
+                subtitle = "\(primaryExitSample.exitCountryName) · \(procs.count) 个进程 · \(targetCount) 个目标"
+                drillSearch = key
+                drillPathFilter = nil
+
+            case .path:
+                let kind = RoutePathKind(rawValue: key) ?? .proxy
+                title = kind.label
+                let procs = Array(NSOrderedSet(array: sortedItems.map(\.processName))) as? [String] ?? []
+                subtitle = "\(providerStr) · \(procs.prefix(3).joined(separator: ", "))\(procs.count > 3 ? " 等 \(procs.count) 个进程" : "")"
+                drillSearch = nil
+                drillPathFilter = (kind == .direct) ? .direct : (kind == .proxy ? .proxy : nil)
+            }
+
+            // Build diagnostic sub-items for inline drill-down
+            let subBuckets = Dictionary(grouping: items) { f -> String in
+                switch flowGroupDimension {
+                case .process: return "\(f.pid)|\(f.exitIP)|\(f.pathKind.rawValue)"
+                case .target:  return "\(f.processName)|\(f.exitIP)|\(f.pathKind.rawValue)"
+                case .exitIP:  return "\(f.processName)|\(f.targetDomain)|\(f.pathKind.rawValue)"
+                case .path:    return "\(f.processName)|\(f.exitIP)|\(f.targetDomain)"
+                }
+            }
+
+            let subItems: [FlowGroupSubItem] = subBuckets.map { subKey, subList in
+                let newestSub = subList.max(by: { $0.timestamp < $1.timestamp })!
+                let subBytes = subList.reduce(UInt64(0)) { $0 + $1.bytesTransferred }
+                let label: String
+                switch flowGroupDimension {
+                case .process:
+                    let doms = Array(NSOrderedSet(array: subList.map(\.targetDomain))) as? [String] ?? []
+                    let domPreview = doms.prefix(2).joined(separator: ", ")
+                    label = "PID \(String(newestSub.pid)) · \(domPreview)"
+                case .target:
+                    label = "\(newestSub.processName)（PID \(String(newestSub.pid))）"
+                case .exitIP:
+                    label = "\(newestSub.processName) → \(newestSub.targetDomain)"
+                case .path:
+                    label = "\(newestSub.processName) → \(newestSub.targetDomain)"
+                }
+                let isDirect = newestSub.pathKind == .direct
+                let isSplit = !isDirect && newestSub.exitCountryCode != heroCC
+                return FlowGroupSubItem(
+                    id: subKey,
+                    label: label,
+                    exitIP: newestSub.exitIP,
+                    exitCountryCode: newestSub.exitCountryCode,
+                    exitCountryName: newestSub.exitCountryName,
+                    pathKind: newestSub.pathKind,
+                    count: subList.count,
+                    bytes: subBytes,
+                    latestTime: newestSub.formattedTime,
+                    isAlert: isDirect,
+                    isSplit: isSplit
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.isAlert != rhs.isAlert { return lhs.isAlert }
+                if lhs.isSplit != rhs.isSplit { return lhs.isSplit }
+                if lhs.count != rhs.count { return lhs.count > rhs.count }
+                return lhs.bytes > rhs.bytes
+            }
+
+            return FlowGroupSummary(
+                id: "\(flowGroupDimension.rawValue):\(key)",
+                title: title,
+                subtitle: subtitle,
+                primaryExitIP: primaryExitSample.exitIP,
+                primaryCountryCode: primaryExitSample.exitCountryCode,
+                primaryCountryName: primaryExitSample.exitCountryName,
+                uniqueExitCount: uniqueExitCount,
+                hasDirect: hasDirect,
+                hasSplit: hasSplit,
+                flowCount: items.count,
+                percentage: pct,
+                totalBytes: totalBytes,
+                latestTime: newest.formattedTime,
+                drillSearch: drillSearch,
+                drillPathFilter: drillPathFilter,
+                subItems: subItems
+            )
+        }
+
+        return summaries.sorted { lhs, rhs in
+            if lhs.flowCount != rhs.flowCount { return lhs.flowCount > rhs.flowCount }
+            if lhs.totalBytes != rhs.totalBytes { return lhs.totalBytes > rhs.totalBytes }
+            return lhs.title < rhs.title
+        }
+    }
+
+    nonisolated static func formatByteCount(_ bytes: UInt64) -> String {
+        if bytes >= 1_048_576 {
+            return String(format: "%.1f MB", Double(bytes) / 1_048_576.0)
+        } else if bytes >= 1024 {
+            let kb = Double(bytes) / 1024.0
+            return kb >= 100 ? String(format: "%.0f KB", kb) : String(format: "%.1f KB", kb)
+        }
+        return "\(bytes) B"
     }
 
     var recentPopoverFlows: [FlowRecord] {
@@ -474,7 +848,52 @@ final class AppStore {
     }
 
     var totalRulesCount: Int {
-        appRules.filter(\.enabled).count + domainRules.filter(\.enabled).count
+        providers.filter(\.enabled).count
+    }
+
+    func providerName(for id: String) -> String {
+        if let p = providers.first(where: { $0.id == id }) {
+            return p.name
+        }
+        return id.isEmpty ? "—" : id
+    }
+
+    var guardStatus: GuardStatus? {
+        liveStatus?.guardStatus
+    }
+
+    func updateGuardConfig(_ cfg: GuardConfig) {
+        guardErrorMessage = nil
+        guard daemonConnected else {
+            guardErrorMessage = "请先启用后台引擎 flowtapd 后再开启防护网关"
+            return
+        }
+        let reqID = UUID().uuidString
+        pendingGuardRequestID = reqID
+        daemonClient.send(IPCRequest(
+            id: reqID,
+            method: "update_guard",
+            guardConfig: cfg
+        ))
+    }
+
+    func probeGuardNow() {
+        guard !isProbingGuard else { return }
+        guard daemonConnected else {
+            guardErrorMessage = "后台引擎未连接"
+            return
+        }
+        guardErrorMessage = nil
+        isProbingGuard = true
+        guardToast = "校验中…"
+        daemonClient.send(IPCRequest(id: UUID().uuidString, method: "probe_guard"))
+        Task {
+            try? await Task.sleep(for: .seconds(6))
+            if self.isProbingGuard {
+                self.isProbingGuard = false
+                self.guardToast = nil
+            }
+        }
     }
 
     // MARK: - Actions
@@ -541,26 +960,89 @@ final class AppStore {
         onMenuBarStateDidChange?()
     }
 
-    private func pushRulesToDaemon() {
+    private func pushProvidersToDaemon() {
         guard daemonConnected else { return }
         daemonClient.send(IPCRequest(
             id: UUID().uuidString,
-            method: "update_rules",
-            appRules: appRules,
-            domainRules: domainRules,
+            method: "update_providers",
+            providers: providers,
             ignoredDomains: ignoredDomains
         ))
     }
 
-    func toggleAppScopeMode(_ id: String) {
-        if let idx = appRules.firstIndex(where: { $0.id == id }) {
-            let nextScoped = !appRules[idx].isDomainScoped
-            appRules[idx].onlyMatchedDomains = nextScoped
-            if !nextScoped && appRules[idx].matchKind == .domainOnly {
-                appRules[idx].matchKind = appRules[idx].pattern.hasPrefix("/") ? .bundlePath : .commandKeyword
+    func toggleProviderEnabled(_ id: String) {
+        if let idx = providers.firstIndex(where: { $0.id == id }) {
+            providers[idx].enabled.toggle()
+            if !providers[idx].enabled && selectedScopeID == id {
+                selectedScopeID = "all"
             }
-            pushRulesToDaemon()
+            pushProvidersToDaemon()
         }
+    }
+
+    func toggleProviderGuard(_ id: String) {
+        if let idx = providers.firstIndex(where: { $0.id == id }) {
+            providers[idx].guardEnabled.toggle()
+            pushProvidersToDaemon()
+        }
+    }
+
+    func setProviderUpstream(_ id: String, upstream: String) {
+        if let idx = providers.firstIndex(where: { $0.id == id }) {
+            let trimmed = upstream.trimmingCharacters(in: .whitespacesAndNewlines)
+            providers[idx].upstreamAddr = trimmed.isEmpty ? nil : trimmed
+            pushProvidersToDaemon()
+        }
+    }
+
+    func addProvider(name: String, domains: [String]) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+        let cleanedDoms = domains
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        guard !cleanedDoms.isEmpty else { return }
+
+        let idBase = trimmedName.lowercased()
+            .replacingOccurrences(of: " ", with: "-")
+            .filter { $0.isLetter || $0.isNumber || $0 == "-" }
+        let id = (idBase.isEmpty || providers.contains(where: { $0.id == idBase }))
+            ? UUID().uuidString.lowercased()
+            : idBase
+
+        providers.append(AIProvider(
+            id: id,
+            name: trimmedName,
+            domains: Array(NSOrderedSet(array: cleanedDoms)) as? [String] ?? cleanedDoms,
+            enabled: true,
+            guardEnabled: true,
+            upstreamAddr: nil
+        ))
+        pushProvidersToDaemon()
+    }
+
+    func removeProvider(_ id: String) {
+        providers.removeAll { $0.id == id }
+        if selectedScopeID == id {
+            selectedScopeID = "all"
+        }
+        pushProvidersToDaemon()
+    }
+
+    func addDomain(to providerID: String, pattern: String) {
+        let cleaned = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleaned.isEmpty,
+              let idx = providers.firstIndex(where: { $0.id == providerID }) else { return }
+        if !providers[idx].domains.contains(cleaned) {
+            providers[idx].domains.append(cleaned)
+            pushProvidersToDaemon()
+        }
+    }
+
+    func removeDomain(from providerID: String, pattern: String) {
+        guard let idx = providers.firstIndex(where: { $0.id == providerID }) else { return }
+        providers[idx].domains.removeAll { $0 == pattern }
+        pushProvidersToDaemon()
     }
 
     func addIgnoredDomain(_ pattern: String) {
@@ -592,7 +1074,7 @@ final class AppStore {
         }
 
         onMenuBarStateDidChange?()
-        pushRulesToDaemon()
+        pushProvidersToDaemon()
     }
 
     func undoRecentIgnore() {
@@ -601,7 +1083,6 @@ final class AppStore {
         recentIgnoreUndo = nil
 
         ignoredDomains.removeAll { $0.id == state.ruleID || $0.pattern == state.pattern }
-        // Restore removed flows cleanly in timestamp-descending order
         var merged = flows
         let existingIDs = Set(merged.map(\.id))
         for f in state.removedFlows where !existingIDs.contains(f.id) {
@@ -614,7 +1095,7 @@ final class AppStore {
         }
 
         onMenuBarStateDidChange?()
-        pushRulesToDaemon()
+        pushProvidersToDaemon()
     }
 
     func removeIgnoredDomain(_ id: String) {
@@ -623,14 +1104,14 @@ final class AppStore {
             return
         }
         ignoredDomains.removeAll { $0.id == id }
-        pushRulesToDaemon()
+        pushProvidersToDaemon()
     }
 
     func clearAllIgnoredDomains() {
         undoDismissTask?.cancel()
         recentIgnoreUndo = nil
         ignoredDomains.removeAll()
-        pushRulesToDaemon()
+        pushProvidersToDaemon()
     }
 
     private static func domainMatchesPattern(_ domain: String, pattern: String) -> Bool {
@@ -641,54 +1122,6 @@ final class AppStore {
             return d == suffix || d.hasSuffix("." + suffix)
         }
         return d == p
-    }
-
-    func toggleAppRule(_ id: String) {
-        if let idx = appRules.firstIndex(where: { $0.id == id }) {
-            appRules[idx].enabled.toggle()
-            if !appRules[idx].enabled && selectedScopeID == id {
-                selectedScopeID = "all"
-            }
-            pushRulesToDaemon()
-        }
-    }
-
-    func addAppRule(name: String, kind: AppMatchKind, pattern: String, includeChildren: Bool = true) {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedPattern = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, !trimmedPattern.isEmpty else { return }
-        if appRules.contains(where: { $0.pattern.lowercased() == trimmedPattern.lowercased() }) { return }
-        let rule = MonitoredAppRule(
-            id: UUID().uuidString.lowercased(),
-            name: trimmedName,
-            matchKind: kind,
-            pattern: trimmedPattern,
-            includeChildren: includeChildren,
-            enabled: true
-        )
-        appRules.append(rule)
-        pushRulesToDaemon()
-    }
-
-    func removeAppRule(_ id: String) {
-        appRules.removeAll { $0.id == id }
-        if selectedScopeID == id {
-            selectedScopeID = "all"
-        }
-        pushRulesToDaemon()
-    }
-
-    func addDomainRule(_ pattern: String) {
-        let cleaned = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !cleaned.isEmpty else { return }
-        if domainRules.contains(where: { $0.pattern == cleaned }) { return }
-        domainRules.append(DomainRule(id: UUID().uuidString.lowercased(), pattern: cleaned, enabled: true))
-        pushRulesToDaemon()
-    }
-
-    func removeDomainRule(_ id: String) {
-        domainRules.removeAll { $0.id == id }
-        pushRulesToDaemon()
     }
 
     func exportFilteredFlowsCSV() {
@@ -709,61 +1142,20 @@ final class AppStore {
     // MARK: - Default Preview Dataset (Shown only before live flowtapd connects)
 
     private func loadDefaultPreviewData() {
-        appRules = [
-            MonitoredAppRule(id: "claude-cli", name: "Claude Code CLI", matchKind: .commandKeyword, pattern: "claude", includeChildren: true, enabled: true),
-            MonitoredAppRule(id: "claude-app", name: "Claude.app", matchKind: .bundlePath, pattern: "/Applications/Claude.app", includeChildren: true, enabled: true),
-            MonitoredAppRule(id: "chrome", name: "Chrome（域名命中）", matchKind: .domainOnly, pattern: "/Applications/Google Chrome.app", includeChildren: false, enabled: true)
-        ]
-        domainRules = [
-            DomainRule(id: "d1", pattern: "*.anthropic.com", enabled: true),
-            DomainRule(id: "d2", pattern: "*.claude.ai", enabled: true),
-            DomainRule(id: "d3", pattern: "*.claude.com", enabled: true),
-            DomainRule(id: "d4", pattern: "*.claudeusercontent.com", enabled: true),
-            DomainRule(id: "d5", pattern: "statsig.anthropic.com", enabled: true)
+        providers = [
+            AIProvider(id: "claude", name: "Claude", domains: ["*.anthropic.com", "*.claude.ai", "*.claude.com", "*.claudeusercontent.com", "statsig.anthropic.com"]),
+            AIProvider(id: "openai", name: "OpenAI", domains: ["*.openai.com", "*.chatgpt.com", "*.oaistatic.com", "*.oaiusercontent.com"]),
+            AIProvider(id: "gemini", name: "Gemini", domains: ["*.gemini.google.com", "aistudio.google.com", "*.googleapis.com"])
         ]
 
         let now = Date()
         func ago(_ sec: TimeInterval) -> Date { now.addingTimeInterval(-sec) }
 
-        var seeded: [FlowRecord] = [
-            FlowRecord(id: "f1", timestamp: ago(8), appRuleID: "claude-cli", processName: "claude", pid: 48210, commandLine: "node ~/.local/share/claude-code/cli.js", targetDomain: "api.anthropic.com", targetIP: "160.79.104.10", targetPort: 443, exitIP: "104.28.214.89", exitCountryCode: "US", exitCity: "San Jose", exitASN: "AS209242", exitNode: "美国-01", latencyMs: 46, pathKind: .proxy, bytesTransferred: 145_408),
-            FlowRecord(id: "f2", timestamp: ago(11), appRuleID: "claude-cli", processName: "claude", pid: 48210, commandLine: "node ~/.local/share/claude-code/cli.js", targetDomain: "statsig.anthropic.com", targetIP: "34.120.88.21", targetPort: 443, exitIP: "203.0.113.25", exitCountryCode: "CN", exitCity: "Beijing", exitASN: "AS64514", exitNode: "直连", latencyMs: 18, pathKind: .direct, bytesTransferred: 18_432),
-            FlowRecord(id: "f3", timestamp: ago(16), appRuleID: "chrome", processName: "Chrome", pid: 19302, commandLine: "/Applications/Google Chrome.app", targetDomain: "claude.ai", targetIP: "104.18.42.19", targetPort: 443, exitIP: "104.28.214.89", exitCountryCode: "US", exitCity: "San Jose", exitASN: "AS209242", exitNode: "美国-01", latencyMs: 44, pathKind: .tun, bytesTransferred: 91_136),
-            FlowRecord(id: "f4", timestamp: ago(22), appRuleID: "claude-cli", processName: "claude", pid: 48210, commandLine: "node ~/.local/share/claude-code/cli.js", targetDomain: "sentry.io", targetIP: "34.117.186.192", targetPort: 443, exitIP: "203.0.113.25", exitCountryCode: "CN", exitCity: "Beijing", exitASN: "AS64514", exitNode: "直连", latencyMs: 21, pathKind: .direct, bytesTransferred: 6_553),
-            FlowRecord(id: "f5", timestamp: ago(29), appRuleID: "claude-app", processName: "Claude", pid: 31105, commandLine: "/Applications/Claude.app/Contents/MacOS/Claude", targetDomain: "cdn.claudeusercontent.com", targetIP: "104.18.42.19", targetPort: 443, exitIP: "45.76.198.12", exitCountryCode: "JP", exitCity: "Tokyo", exitASN: "AS20473", exitNode: "日本-02", latencyMs: 62, pathKind: .proxy, bytesTransferred: 319_488),
-            FlowRecord(id: "f6", timestamp: ago(36), appRuleID: "claude-app", processName: "Claude", pid: 31105, commandLine: "/Applications/Claude.app/Contents/MacOS/Claude", targetDomain: "api.claude.ai", targetIP: "160.79.104.10", targetPort: 443, exitIP: "104.28.214.89", exitCountryCode: "US", exitCity: "San Jose", exitASN: "AS209242", exitNode: "美国-01", latencyMs: 46, pathKind: .proxy, bytesTransferred: 57_344),
-            FlowRecord(id: "f7", timestamp: ago(40), appRuleID: "claude-cli", processName: "claude", pid: 48210, commandLine: "node ~/.local/share/claude-code/cli.js", targetDomain: "platform.claude.com", targetIP: "13.225.78.91", targetPort: 443, exitIP: "104.28.214.89", exitCountryCode: "US", exitCity: "San Jose", exitASN: "AS209242", exitNode: "美国-01", latencyMs: 47, pathKind: .proxy, bytesTransferred: 24_576),
-            FlowRecord(id: "f8", timestamp: ago(48), appRuleID: "chrome", processName: "Chrome", pid: 19302, commandLine: "/Applications/Google Chrome.app", targetDomain: "console.anthropic.com", targetIP: "160.79.104.10", targetPort: 443, exitIP: "104.28.214.89", exitCountryCode: "US", exitCity: "San Jose", exitASN: "AS209242", exitNode: "美国-01", latencyMs: 44, pathKind: .tun, bytesTransferred: 41_984),
-            FlowRecord(id: "f9", timestamp: ago(61), appRuleID: "claude-app", processName: "Claude", pid: 31105, commandLine: "/Applications/Claude.app/Contents/MacOS/Claude", targetDomain: "assets.claude.ai", targetIP: "104.18.42.19", targetPort: 443, exitIP: "45.76.198.12", exitCountryCode: "JP", exitCity: "Tokyo", exitASN: "AS20473", exitNode: "日本-02", latencyMs: 63, pathKind: .proxy, bytesTransferred: 128_000),
-            FlowRecord(id: "f10", timestamp: ago(74), appRuleID: "claude-app", processName: "Claude", pid: 31105, commandLine: "/Applications/Claude.app/Contents/MacOS/Claude", targetDomain: "a-cdn.claude.ai", targetIP: "104.18.43.19", targetPort: 443, exitIP: "45.76.198.12", exitCountryCode: "JP", exitCity: "Tokyo", exitASN: "AS20473", exitNode: "日本-02", latencyMs: 61, pathKind: .proxy, bytesTransferred: 64_512),
-            FlowRecord(id: "f11", timestamp: ago(89), appRuleID: "claude-app", processName: "Claude", pid: 31105, commandLine: "/Applications/Claude.app/Contents/MacOS/Claude", targetDomain: "api.anthropic.com", targetIP: "160.79.104.10", targetPort: 443, exitIP: "104.28.214.89", exitCountryCode: "US", exitCity: "San Jose", exitASN: "AS209242", exitNode: "美国-01", latencyMs: 46, pathKind: .proxy, bytesTransferred: 88_064)
+        flows = [
+            FlowRecord(id: "f1", timestamp: ago(8), appRuleID: "claude", processName: "claude", pid: 48210, commandLine: "node ~/.local/share/claude-code/cli.js", targetDomain: "api.anthropic.com", targetIP: "160.79.104.10", targetPort: 443, exitIP: "198.51.100.42", exitCountryCode: "US", exitCity: "Washington", exitASN: "AS64512", exitNode: "出口锁", latencyMs: 46, pathKind: .proxy, bytesTransferred: 145_408),
+            FlowRecord(id: "f2", timestamp: ago(14), appRuleID: "openai", processName: "pi", pid: 52110, commandLine: "pi chat --model gpt-5", targetDomain: "api.openai.com", targetIP: "172.66.0.243", targetPort: 443, exitIP: "198.51.100.42", exitCountryCode: "US", exitCity: "Washington", exitASN: "AS64512", exitNode: "出口锁", latencyMs: 49, pathKind: .proxy, bytesTransferred: 82_120),
+            FlowRecord(id: "f3", timestamp: ago(22), appRuleID: "gemini", processName: "agy", pid: 31105, commandLine: "/Applications/Antigravity.app", targetDomain: "daily-cloudcode-pa.googleapis.com", targetIP: "142.250.71.106", targetPort: 443, exitIP: "198.51.100.42", exitCountryCode: "US", exitCity: "Washington", exitASN: "AS64512", exitNode: "出口锁", latencyMs: 52, pathKind: .proxy, bytesTransferred: 319_488),
+            FlowRecord(id: "f4", timestamp: ago(31), appRuleID: "claude", processName: "Chrome", pid: 19302, commandLine: "/Applications/Google Chrome.app", targetDomain: "claude.ai", targetIP: "104.18.42.19", targetPort: 443, exitIP: "198.51.100.42", exitCountryCode: "US", exitCity: "Washington", exitASN: "AS64512", exitNode: "出口锁", latencyMs: 45, pathKind: .proxy, bytesTransferred: 91_136)
         ]
-
-        let extraDomains = ["api.anthropic.com", "api.anthropic.com", "platform.claude.com", "api.anthropic.com", "docs.anthropic.com"]
-        for i in 0..<13 {
-            let domain = extraDomains[i % extraDomains.count]
-            seeded.append(
-                FlowRecord(
-                    id: "fx\(i)",
-                    timestamp: ago(Double(105 + i * 19)),
-                    appRuleID: "claude-cli",
-                    processName: "claude",
-                    pid: 48210,
-                    commandLine: "node ~/.local/share/claude-code/cli.js",
-                    targetDomain: domain,
-                    targetIP: "160.79.104.10",
-                    targetPort: 443,
-                    exitIP: "104.28.214.89",
-                    exitCountryCode: "US",
-                    exitCity: "San Jose",
-                    exitASN: "AS209242",
-                    exitNode: "美国-01",
-                    latencyMs: 45 + (i % 4),
-                    pathKind: .proxy,
-                    bytesTransferred: UInt64(28_000 + (i * 11_300))
-                )
-            )
-        }
-        flows = seeded
     }
 }

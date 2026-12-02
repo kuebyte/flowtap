@@ -212,7 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let hosting = NSHostingController(rootView: contentView)
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 920, height: 600),
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 600),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -221,7 +221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
-        win.minSize = NSSize(width: 780, height: 500)
+        win.minSize = NSSize(width: 840, height: 500)
         win.isReleasedWhenClosed = false
         win.contentViewController = hosting
         win.appearance = store.appearance.nsAppearance

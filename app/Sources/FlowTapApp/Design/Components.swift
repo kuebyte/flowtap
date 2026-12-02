@@ -138,7 +138,7 @@ struct UnifiedScopeDropdownButton: View {
 
     private var current: ScopeDropdownOption {
         options.first(where: { $0.id == selectedID }) ?? options.first ?? ScopeDropdownOption(
-            id: "all", label: "全部监听目标", shortMeta: "", dotColor: palette.green, isAlert: false
+            id: "all", label: "全部服务", shortMeta: "", dotColor: palette.green, isAlert: false
         )
     }
 

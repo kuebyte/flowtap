@@ -4,8 +4,8 @@ struct RulesConfigView: View {
     @Bindable var store: AppStore
     let palette: FlowTapPalette
 
-    @State private var showAddAppSheet = false
-    @State private var showAddDomainField = false
+    @State private var showAddProviderSheet = false
+    @State private var addingDomainForID: String? = nil
     @State private var newDomainInput = ""
     @State private var showAddIgnoredField = false
     @State private var newIgnoredInput = ""
@@ -13,17 +13,20 @@ struct RulesConfigView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
-                // Section 1: Monitored Apps / Processes
+                // Section 1: AI Providers (Unified Monitoring & Guard Dimension)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("监听应用 / 进程")
+                        Text("监听服务")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(palette.primaryText)
+                        Text("自动聚合终端、IDE、浏览器等所有客户端对目标域名的访问")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.mutedText)
                         Spacer()
                         Button {
-                            showAddAppSheet = true
+                            showAddProviderSheet = true
                         } label: {
-                            Text("+ 添加")
+                            Text("+ 添加服务")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(palette.blue)
                         }
@@ -31,142 +34,21 @@ struct RulesConfigView: View {
                     }
 
                     VStack(spacing: 0) {
-                        ForEach(Array(store.appRules.enumerated()), id: \.element.id) { idx, rule in
+                        ForEach(Array(store.providers.enumerated()), id: \.element.id) { idx, provider in
                             if idx > 0 {
                                 Rectangle().fill(palette.hairline).frame(height: 1)
                             }
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(rule.name)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(rule.enabled ? palette.primaryText : palette.mutedText)
-                                    Text(rule.subtitle)
-                                        .font(.system(size: 11.5, design: .monospaced))
-                                        .foregroundStyle(palette.mutedText)
-                                        .lineLimit(1)
-                                }
-
-                                Spacer()
-
-                                Button {
-                                    store.toggleAppScopeMode(rule.id)
-                                } label: {
-                                    Text(rule.isDomainScoped ? "仅关联域名" : "全部流量")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(rule.isDomainScoped ? palette.blue : palette.mutedText)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                .fill(rule.isDomainScoped ? palette.blue.opacity(0.12) : palette.subtleBg)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .help("点击切换：仅记录命中监听域名的流量 / 记录该应用全部流量")
-
-                                Button {
-                                    store.toggleAppRule(rule.id)
-                                } label: {
-                                    Text(rule.enabled ? "已启用" : "已停用")
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(rule.enabled ? palette.green : palette.mutedText)
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    store.removeAppRule(rule.id)
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundStyle(palette.mutedText)
-                                        .frame(width: 22, height: 22)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
+                            providerRow(provider)
                         }
                     }
                     .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.cardBg))
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
                 }
 
-                // Section 2: Monitored Domains
+                // Section 2: Ignored Domains
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("监听域名")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(palette.primaryText)
-                        Spacer()
-                        Button {
-                            withAnimation(.easeOut(duration: 0.14)) {
-                                showAddDomainField.toggle()
-                            }
-                        } label: {
-                            Text(showAddDomainField ? "完成" : "+ 添加域名")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(palette.blue)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        if showAddDomainField {
-                            HStack(spacing: 8) {
-                                TextField("输入域名，如 *.openai.com 或 api.example.com", text: $newDomainInput)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(palette.primaryText)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 7)
-                                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.subtleBg))
-                                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.hairline, lineWidth: 1))
-                                    .onSubmit { commitDomain() }
-
-                                Button("加入") {
-                                    commitDomain()
-                                }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(palette.blue)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(palette.blue.opacity(0.14)))
-                            }
-                        }
-
-                        FlowWrapLayout(horizontalSpacing: 14, verticalSpacing: 10) {
-                            ForEach(store.domainRules) { rule in
-                                HStack(spacing: 6) {
-                                    Text(rule.pattern)
-                                        .font(.system(size: 12, design: .monospaced))
-                                        .foregroundStyle(palette.secondaryText)
-                                    Button {
-                                        store.removeDomainRule(rule.id)
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 9, weight: .semibold))
-                                            .foregroundStyle(palette.mutedText)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.subtleBg))
-                            }
-                        }
-                    }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.cardBg))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
-                }
-
-                // Section 2.5: Ignored Domains (Suppress non-AI noise & leak alerts)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("忽略名单")
+                        Text("忽略域名")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(palette.primaryText)
                         Text("不上报也不触发直连告警，随时可撤回")
@@ -196,7 +78,7 @@ struct RulesConfigView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         if showAddIgnoredField {
                             HStack(spacing: 8) {
-                                TextField("输入要忽略的域名，如 statsig.anthropic.com 或 *.example.com", text: $newIgnoredInput)
+                                TextField("输入要忽略的域名，如 play.googleapis.com", text: $newIgnoredInput)
                                     .textFieldStyle(.plain)
                                     .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(palette.primaryText)
@@ -206,15 +88,13 @@ struct RulesConfigView: View {
                                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.hairline, lineWidth: 1))
                                     .onSubmit { commitIgnored() }
 
-                                Button("忽略") {
-                                    commitIgnored()
-                                }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(palette.blue)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(palette.blue.opacity(0.14)))
+                                Button("忽略") { commitIgnored() }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(palette.blue)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.blue.opacity(0.14)))
                             }
                         }
 
@@ -223,7 +103,7 @@ struct RulesConfigView: View {
                                 .font(.system(size: 12))
                                 .foregroundStyle(palette.mutedText)
                         } else {
-                            FlowWrapLayout(horizontalSpacing: 14, verticalSpacing: 10) {
+                            FlowWrapLayout(horizontalSpacing: 10, verticalSpacing: 8) {
                                 ForEach(store.ignoredDomains) { rule in
                                     HStack(spacing: 6) {
                                         Text(rule.pattern)
@@ -251,7 +131,7 @@ struct RulesConfigView: View {
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
                 }
 
-                // Section 3: Appearance & Menu Bar Preferences (Unified, Clean)
+                // Section 3: Appearance & Menu Bar Preferences
                 VStack(alignment: .leading, spacing: 10) {
                     Text("外观与状态栏")
                         .font(.system(size: 13, weight: .semibold))
@@ -288,14 +168,114 @@ struct RulesConfigView: View {
             }
             .padding(24)
         }
-        .sheet(isPresented: $showAddAppSheet) {
-            AddAppRuleSheet(store: store, palette: palette, isPresented: $showAddAppSheet)
+        .sheet(isPresented: $showAddProviderSheet) {
+            AddProviderSheet(store: store, palette: palette, isPresented: $showAddProviderSheet)
         }
     }
 
-    private func commitDomain() {
-        store.addDomainRule(newDomainInput)
-        newDomainInput = ""
+    @ViewBuilder
+    private func providerRow(_ provider: AIProvider) -> some View {
+        let isAddingDomain = (addingDomainForID == provider.id)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Text(provider.name)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(provider.enabled ? palette.primaryText : palette.mutedText)
+
+                Text("\(provider.domains.count) 个域名")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.mutedText)
+
+                Spacer()
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        if isAddingDomain {
+                            addingDomainForID = nil
+                        } else {
+                            addingDomainForID = provider.id
+                            newDomainInput = ""
+                        }
+                    }
+                } label: {
+                    Text(isAddingDomain ? "完成" : "+ 域名")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.blue)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    store.toggleProviderEnabled(provider.id)
+                } label: {
+                    Text(provider.enabled ? "已启用" : "已停用")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(provider.enabled ? palette.green : palette.mutedText)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    store.removeProvider(provider.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.mutedText)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if isAddingDomain {
+                HStack(spacing: 8) {
+                    TextField("添加域名，如 *.example.com", text: $newDomainInput)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(palette.primaryText)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(palette.subtleBg))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.hairline, lineWidth: 1))
+                        .onSubmit {
+                            store.addDomain(to: provider.id, pattern: newDomainInput)
+                            newDomainInput = ""
+                        }
+
+                    Button("加入") {
+                        store.addDomain(to: provider.id, pattern: newDomainInput)
+                        newDomainInput = ""
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.blue)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(palette.blue.opacity(0.14)))
+                }
+            }
+
+            FlowWrapLayout(horizontalSpacing: 8, verticalSpacing: 7) {
+                ForEach(provider.domains, id: \.self) { dom in
+                    HStack(spacing: 5) {
+                        Text(dom)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(provider.enabled ? palette.secondaryText : palette.mutedText)
+                        Button {
+                            store.removeDomain(from: provider.id, pattern: dom)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(palette.mutedText)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(palette.subtleBg))
+                }
+            }
+        }
+        .padding(16)
     }
 
     private func commitIgnored() {
@@ -317,31 +297,28 @@ struct RulesConfigView: View {
     }
 }
 
-// MARK: - Sheet for Picking Real Running macOS Apps or Custom CLI Keyword
+// MARK: - Sheet for Adding AI Provider (Presets + Custom)
 
-private struct AddAppRuleSheet: View {
+private struct AddProviderSheet: View {
     @Bindable var store: AppStore
     let palette: FlowTapPalette
     @Binding var isPresented: Bool
 
-    @State private var runningApps: [RunningMacApp] = []
-    @State private var customName = ""
-    @State private var customKeyword = ""
-    @State private var includeChildren = true
-    @State private var filterText = ""
+    @State private var nameInput = ""
+    @State private var domainsInput = ""
 
-    private var filteredApps: [RunningMacApp] {
-        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return runningApps }
-        return runningApps.filter {
-            $0.name.lowercased().contains(q) || $0.bundlePath.lowercased().contains(q)
-        }
-    }
+    private let presets: [(name: String, domains: [String])] = [
+        ("Cursor", ["*.cursor.sh", "*.cursor.com", "*.cursorapi.com"]),
+        ("xAI Grok", ["*.x.ai", "*.grok.com"]),
+        ("DeepSeek", ["*.deepseek.com"]),
+        ("Perplexity", ["*.perplexity.ai"]),
+        ("GitHub Copilot", ["*.githubcopilot.com", "copilot-proxy.githubusercontent.com"])
+    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("添加监听应用或 CLI 进程")
+                Text("添加服务")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(palette.primaryText)
                 Spacer()
@@ -351,110 +328,85 @@ private struct AddAppRuleSheet: View {
                     .foregroundStyle(palette.mutedText)
             }
 
-            // Custom CLI Process Keyword
+            // Quick Presets
             VStack(alignment: .leading, spacing: 8) {
-                Text("方式一：CLI / 命令行关键词")
+                Text("快捷预设")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.mutedText)
-                HStack(spacing: 8) {
-                    TextField("显示名（如 Codex CLI）", text: $customName)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.primaryText)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(palette.subtleBg))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.hairline, lineWidth: 1))
 
-                    TextField("进程/命令关键词（如 codex）", text: $customKeyword)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(palette.primaryText)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(palette.subtleBg))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.hairline, lineWidth: 1))
-
-                    Button("添加") {
-                        let name = customName.isEmpty ? customKeyword : customName
-                        store.addAppRule(name: name, kind: .commandKeyword, pattern: customKeyword, includeChildren: includeChildren)
-                        isPresented = false
+                FlowWrapLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                    ForEach(presets, id: \.name) { preset in
+                        let exists = store.providers.contains { $0.name.lowercased() == preset.name.lowercased() }
+                        Button {
+                            store.addProvider(name: preset.name, domains: preset.domains)
+                            isPresented = false
+                        } label: {
+                            Text(exists ? "\(preset.name)（已有）" : "+ \(preset.name)")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(exists ? palette.mutedText : palette.blue)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(exists ? palette.subtleBg : palette.blue.opacity(0.13)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(exists)
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.blue)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.blue.opacity(0.14)))
-                    .disabled(customKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
 
             Rectangle().fill(palette.hairline).frame(height: 1)
 
-            // Real Running macOS Apps from NSWorkspace
+            // Custom Provider
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("方式二：从本机正在运行的应用选择")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.mutedText)
-                    Spacer()
-                    TextField("筛选应用名…", text: $filterText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.primaryText)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .frame(width: 150)
-                        .background(RoundedRectangle(cornerRadius: 7).fill(palette.subtleBg))
-                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.hairline, lineWidth: 1))
-                }
+                Text("自定义服务")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.mutedText)
 
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(filteredApps.enumerated()), id: \.element.id) { idx, app in
-                            if idx > 0 {
-                                Rectangle().fill(palette.hairline).frame(height: 1)
-                            }
-                            Button {
-                                store.addAppRule(name: app.name, kind: .bundlePath, pattern: app.bundlePath, includeChildren: true)
-                                isPresented = false
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(app.name)
-                                            .font(.system(size: 12.5, weight: .medium))
-                                            .foregroundStyle(palette.primaryText)
-                                        Text(app.bundlePath)
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(palette.mutedText)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-                                    Spacer()
-                                    Text("选择")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(palette.blue)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                TextField("服务名称，如 GitHub 或 Mistral", text: $nameInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.primaryText)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.subtleBg))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.hairline, lineWidth: 1))
+
+                TextField("域名列表（逗号分隔），如 *.mistral.ai, api.mistral.ai", text: $domainsInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(palette.primaryText)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.subtleBg))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.hairline, lineWidth: 1))
+                    .onSubmit { commitCustom() }
+
+                HStack {
+                    Spacer()
+                    Button("添加服务") { commitCustom() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.blue)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(palette.blue.opacity(0.14)))
+                        .disabled(nameInput.trimmingCharacters(in: .whitespaces).isEmpty || domainsInput.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
-                .frame(height: 220)
-                .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardBg))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.cardBorder, lineWidth: 1))
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 440)
         .background(palette.windowBg)
-        .onAppear {
-            runningApps = RunningAppsDiscovery.currentApps()
-        }
+    }
+
+    private func commitCustom() {
+        let doms = domainsInput
+            .components(separatedBy: CharacterSet(charactersIn: ",，\n "))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !nameInput.trimmingCharacters(in: .whitespaces).isEmpty, !doms.isEmpty else { return }
+        store.addProvider(name: nameInput, domains: doms)
+        isPresented = false
     }
 }
 

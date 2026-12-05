@@ -49,6 +49,7 @@ type Status struct {
 	ListenAddr        string                    `json:"listenAddr"`
 	ListenError       string                    `json:"listenError,omitempty"`
 	UpstreamAddr      string                    `json:"upstreamAddr"`
+	FallbackProxy     string                    `json:"fallbackProxy,omitempty"`
 	AllowedCountries  []string                  `json:"allowedCountries"`
 	FailClosed        bool                      `json:"failClosed"`
 	OnlyAllowedHosts  bool                      `json:"onlyAllowedHosts"`
@@ -242,6 +243,15 @@ func (g *Gateway) ApplyConfig(next config.GuardConfig) error {
 		}
 		if isSelfLoop(up.hostPort, next.ListenPort) {
 			return fmt.Errorf("上游代理不能指向防护网关自身端口 127.0.0.1:%d", next.ListenPort)
+		}
+	}
+	if next.FallbackProxy != "" {
+		fb, err := parseUpstream(next.FallbackProxy)
+		if err != nil {
+			return fmt.Errorf("非 AI 日常代理格式无效：%w", err)
+		}
+		if isSelfLoop(fb.hostPort, next.ListenPort) {
+			return fmt.Errorf("非 AI 日常代理不能指向防护网关自身端口 127.0.0.1:%d", next.ListenPort)
 		}
 	}
 
@@ -585,6 +595,7 @@ func (g *Gateway) statusLocked() Status {
 		ListenAddr:        addr,
 		ListenError:       g.listenErr,
 		UpstreamAddr:      g.cfg.UpstreamAddr,
+		FallbackProxy:     g.cfg.FallbackProxy,
 		AllowedCountries:  allowed,
 		FailClosed:        g.cfg.FailClosed,
 		OnlyAllowedHosts:  g.cfg.OnlyAllowedHosts,
@@ -682,7 +693,11 @@ func (g *Gateway) resolveRoute(targetHost string) (action routeAction, upstreamA
 			if cfg.OnlyAllowedHosts {
 				return routeActionBlock, "", "非受保护服务域名已拦截：" + targetHost
 			}
-			return routeActionPassthrough, "", ""
+			fb := ""
+			if cfg.FallbackProxy != "" && !isLocalOrPrivateHost(targetHost) {
+				fb = cfg.FallbackProxy
+			}
+			return routeActionPassthrough, fb, ""
 		}
 		if strings.TrimSpace(prov.UpstreamAddr) != "" {
 			effectiveUpstream = strings.TrimSpace(prov.UpstreamAddr)
@@ -727,6 +742,31 @@ func isUpstreamTCPReachable(rawUpstream string) bool {
 	}
 	_ = conn.Close()
 	return true
+}
+
+func isLocalOrPrivateHost(host string) bool {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".local") || !strings.Contains(h, ".") && net.ParseIP(h) == nil {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+	}
+	return false
+}
+
+// dialPassthroughTarget connects a non-AI request either via the optional daily fallback
+// proxy (gracefully falling back to direct if the daily proxy is offline) or directly.
+func dialPassthroughTarget(ctx context.Context, fallbackProxy, targetHost string, targetPort uint16) (net.Conn, error) {
+	if fallbackProxy != "" {
+		if conn, err := dialUpstreamTarget(ctx, fallbackProxy, targetHost, targetPort); err == nil {
+			return conn, nil
+		}
+	}
+	return (&net.Dialer{Timeout: upstreamDialTimeout, KeepAlive: 30 * time.Second}).DialContext(
+		ctx, "tcp", net.JoinHostPort(targetHost, strconv.Itoa(int(targetPort))),
+	)
 }
 
 func (g *Gateway) recordForwarded() {
@@ -813,7 +853,7 @@ func (g *Gateway) handleHTTP(clientConn net.Conn, br *bufio.Reader) {
 		ctx, cancel := context.WithTimeout(context.Background(), upstreamDialTimeout)
 		var upConn net.Conn
 		if action == routeActionPassthrough {
-			upConn, err = (&net.Dialer{Timeout: upstreamDialTimeout, KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+			upConn, err = dialPassthroughTarget(ctx, upstreamAddr, host, port)
 		} else {
 			upConn, err = dialUpstreamTarget(ctx, upstreamAddr, host, port)
 		}
@@ -866,7 +906,27 @@ func (g *Gateway) handleHTTP(clientConn net.Conn, br *bufio.Reader) {
 	defer cancel()
 
 	if action == routeActionPassthrough {
-		upConn, err := (&net.Dialer{Timeout: upstreamDialTimeout}).DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+		if upstreamAddr != "" {
+			if up, perr := parseUpstream(upstreamAddr); perr == nil && up.scheme == "http" {
+				if upConn, derr := (&net.Dialer{Timeout: upstreamDialTimeout}).DialContext(ctx, "tcp", up.hostPort); derr == nil {
+					defer upConn.Close()
+					req.Header.Del("Proxy-Authorization")
+					if up.username != "" || up.password != "" {
+						cred := base64.StdEncoding.EncodeToString([]byte(up.username + ":" + up.password))
+						req.Header.Set("Proxy-Authorization", "Basic "+cred)
+					}
+					req.Header.Set("Connection", "close")
+					req.Header.Del("Proxy-Connection")
+					if err := req.WriteProxy(upConn); err != nil {
+						return
+					}
+					g.recordPassthrough()
+					_, _ = io.Copy(clientConn, upConn)
+					return
+				}
+			}
+		}
+		upConn, err := dialPassthroughTarget(ctx, upstreamAddr, host, port)
 		if err != nil {
 			writeHTTPError(clientConn, http.StatusBadGateway, "FlowTap Passthrough Error", err.Error())
 			return
@@ -959,14 +1019,17 @@ func (g *Gateway) servePAC(conn net.Conn) {
 	if port <= 0 {
 		port = g.cfg.ListenPort
 	}
+	fallbackProxy := g.cfg.FallbackProxy
 	re := g.rulesEngine
 	g.mu.RUnlock()
 
 	var providers []config.AIProvider
 	if enabled && re != nil {
 		providers, _ = re.SnapshotProviders()
+	} else {
+		fallbackProxy = ""
 	}
-	body := BuildPACScript(port, providers)
+	body := BuildPACScript(port, providers, fallbackProxy)
 	resp := fmt.Sprintf(
 		"HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\nCache-Control: no-store, no-cache, must-revalidate\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
 		len(body),
@@ -1044,7 +1107,7 @@ func (g *Gateway) handleSOCKS5(clientConn net.Conn, br *bufio.Reader) {
 	var upConn net.Conn
 	var err error
 	if action == routeActionPassthrough {
-		upConn, err = (&net.Dialer{Timeout: upstreamDialTimeout, KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(targetHost, strconv.Itoa(int(targetPort))))
+		upConn, err = dialPassthroughTarget(ctx, upstreamAddr, targetHost, targetPort)
 	} else {
 		upConn, err = dialUpstreamTarget(ctx, upstreamAddr, targetHost, targetPort)
 	}

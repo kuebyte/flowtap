@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -615,4 +616,150 @@ func TestGatewayDisabledSilentPassthrough(t *testing.T) {
 	if upHits.Load() != 0 {
 		t.Fatalf("expected 0 upstream hits in silent passthrough mode, got %d", upHits.Load())
 	}
+}
+
+func TestGatewayFallbackProxyPACAndRouting(t *testing.T) {
+	var aiHits, fbHits atomic.Int32
+	aiUp := startMockHTTPUpstream(t, &aiHits)
+	defer aiUp.Close()
+	fbUp := startMockHTTPUpstream(t, &fbHits)
+	defer fbUp.Close()
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok-from-site")
+	}))
+	defer targetSrv.Close()
+
+	aiAddr := strings.TrimPrefix(aiUp.URL, "http://")
+	fbAddr := strings.TrimPrefix(fbUp.URL, "http://")
+
+	provs := []config.AIProvider{
+		{ID: "claude", Name: "Claude", Domains: []string{"*.anthropic.com"}, Enabled: true, GuardEnabled: true},
+	}
+	rEngine := rules.NewProviderEngine(provs, nil)
+
+	port := reserveFreePort(t)
+	gw := NewGateway(config.GuardConfig{
+		Enabled:       true,
+		ListenPort:    port,
+		UpstreamAddr:  aiAddr,
+		FallbackProxy: fbAddr,
+		FailClosed:    true,
+		SystemProxy:   false,
+	}, rEngine, nil)
+	gw.sysProxyFn = nil
+	gw.probeFn = func(_ context.Context, _ string) probe.ExitInfo {
+		return probe.ExitInfo{IP: "198.51.100.42", CountryCode: "US", ProbedAt: time.Now()}
+	}
+	defer gw.Close()
+
+	if err := gw.ApplyConfig(gw.cfg); err != nil {
+		t.Fatal(err)
+	}
+	gw.ProbeUpstream(context.Background())
+
+	// 1. Self-loop fallback proxy must be rejected.
+	badCfg := gw.cfg
+	badCfg.FallbackProxy = fmt.Sprintf("127.0.0.1:%d", port)
+	if err := gw.ApplyConfig(badCfg); err == nil {
+		t.Fatal("expected self-loop error for FallbackProxy pointing to ListenPort")
+	}
+
+	// 2. PAC routes AI to FlowTap (no DIRECT fallback), LAN to DIRECT, and other sites to FallbackProxy; DIRECT.
+	pacResp, err := (&http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 2 * time.Second}).Get(fmt.Sprintf("http://127.0.0.1:%d/proxy.pac", port))
+	if err != nil {
+		t.Fatalf("GET /proxy.pac failed: %v", err)
+	}
+	pacBytes, _ := io.ReadAll(pacResp.Body)
+	_ = pacResp.Body.Close()
+	pac := string(pacBytes)
+	wantAI := fmt.Sprintf(`if (guarded) return "PROXY 127.0.0.1:%d";`, port)
+	wantFB := fmt.Sprintf(`return "PROXY %s; DIRECT";`, fbAddr)
+	if !strings.Contains(pac, wantAI) || !strings.Contains(pac, wantFB) || !strings.Contains(pac, `isPlainHostName(h)`) {
+		t.Fatalf("unexpected PAC with fallback:\n%s", pac)
+	}
+
+	// 3. Route decision: AI -> aiAddr, public non-AI -> passthrough via fbAddr, private LAN -> direct passthrough ("").
+	act1, up1, _ := gw.resolveRoute("api.anthropic.com")
+	if act1 != routeActionForward || up1 != aiAddr {
+		t.Fatalf("claude route = (%v, %q), want forward via %q", act1, up1, aiAddr)
+	}
+	act2, up2, _ := gw.resolveRoute("github.com")
+	if act2 != routeActionPassthrough || up2 != fbAddr {
+		t.Fatalf("github.com route = (%v, %q), want passthrough via %q", act2, up2, fbAddr)
+	}
+	act3, up3, _ := gw.resolveRoute("10.1.11.241")
+	if act3 != routeActionPassthrough || up3 != "" {
+		t.Fatalf("private LAN route = (%v, %q), want direct passthrough", act3, up3)
+	}
+	act4, up4, _ := gw.resolveRoute("127.0.0.1")
+	if act4 != routeActionPassthrough || up4 != "" {
+		t.Fatalf("loopback route = (%v, %q), want direct passthrough", act4, up4)
+	}
+
+	// 4. Localhost target through gateway skips fallback proxy and goes direct.
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: 3 * time.Second}
+	resp, err := client.Get(targetSrv.URL)
+	if err != nil {
+		t.Fatalf("localhost passthrough failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if fbHits.Load() != 0 || aiHits.Load() != 0 {
+		t.Fatalf("expected loopback request to skip both proxies, got fb=%d ai=%d", fbHits.Load(), aiHits.Load())
+	}
+
+	// 5. Public non-AI CONNECT request routes via fallback proxy (NOT AI upstream).
+	// Use a dedicated local echo server reached through mock fallback proxy by requesting a non-private host via dialPassthroughTarget.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		c, err := echoLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(c, c)
+	}()
+	echoHost, echoPortStr, _ := net.SplitHostPort(echoLn.Addr().String())
+	echoPort, _ := strconv.Atoi(echoPortStr)
+	conn, err := dialPassthroughTarget(context.Background(), fbAddr, echoHost, uint16(echoPort))
+	if err != nil {
+		t.Fatalf("dialPassthroughTarget via fallback failed: %v", err)
+	}
+	_, _ = io.WriteString(conn, "ping")
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("echo mismatch: %q err=%v", string(buf), err)
+	}
+	_ = conn.Close()
+	if fbHits.Load() != 1 || aiHits.Load() != 0 {
+		t.Fatalf("expected 1 fallback hit and 0 AI hits, got fb=%d ai=%d", fbHits.Load(), aiHits.Load())
+	}
+
+	// 6. If fallback proxy is offline, dialPassthroughTarget gracefully falls back to direct instead of failing!
+	deadPort := reserveFreePort(t)
+	echoLn2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn2.Close()
+	go func() {
+		c, err := echoLn2.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(c, c)
+	}()
+	eh2, ep2Str, _ := net.SplitHostPort(echoLn2.Addr().String())
+	ep2, _ := strconv.Atoi(ep2Str)
+	conn2, err := dialPassthroughTarget(context.Background(), fmt.Sprintf("127.0.0.1:%d", deadPort), eh2, uint16(ep2))
+	if err != nil {
+		t.Fatalf("expected graceful direct fallback when daily proxy is offline, got %v", err)
+	}
+	_ = conn2.Close()
 }

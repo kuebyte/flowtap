@@ -146,8 +146,8 @@ func (d *daemonApp) UpdateGuard(guardCfg config.GuardConfig) error {
 	cfgCopy := d.cfg
 	d.cfgMu.Unlock()
 
-	log.Printf("guard config updated: enabled=%v listen=127.0.0.1:%d upstream=%q countries=%v sysProxy=%v onlyAllowed=%v",
-		guardCfg.Enabled, guardCfg.ListenPort, guardCfg.UpstreamAddr, guardCfg.AllowedCountries, guardCfg.SystemProxy, guardCfg.OnlyAllowedHosts)
+	log.Printf("guard config updated: enabled=%v listen=127.0.0.1:%d upstream=%q fallback=%q countries=%v sysProxy=%v onlyAllowed=%v",
+		guardCfg.Enabled, guardCfg.ListenPort, guardCfg.UpstreamAddr, guardCfg.FallbackProxy, guardCfg.AllowedCountries, guardCfg.SystemProxy, guardCfg.OnlyAllowedHosts)
 
 	if d.cfgPath != "" {
 		return config.Save(d.cfgPath, cfgCopy)

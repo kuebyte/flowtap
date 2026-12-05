@@ -48,6 +48,7 @@ type GuardConfig struct {
 	Enabled          bool     `yaml:"enabled" json:"enabled"`
 	ListenPort       int      `yaml:"listen_port" json:"listenPort"`
 	UpstreamAddr     string   `yaml:"upstream_addr" json:"upstreamAddr"`
+	FallbackProxy    string   `yaml:"fallback_proxy,omitempty" json:"fallbackProxy,omitempty"`
 	AllowedCountries []string `yaml:"allowed_countries" json:"allowedCountries"`
 	FailClosed       bool     `yaml:"fail_closed" json:"failClosed"`
 	OnlyAllowedHosts bool     `yaml:"only_allowed_hosts" json:"onlyAllowedHosts"`
@@ -299,6 +300,7 @@ func NormalizeGuardConfig(g *GuardConfig) {
 		g.ListenPort = DefaultGuardListenPort
 	}
 	g.UpstreamAddr = strings.TrimSpace(g.UpstreamAddr)
+	g.FallbackProxy = strings.TrimSpace(g.FallbackProxy)
 	seen := make(map[string]struct{}, len(g.AllowedCountries))
 	cleaned := make([]string, 0, len(g.AllowedCountries))
 	for _, raw := range g.AllowedCountries {

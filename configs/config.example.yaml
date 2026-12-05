@@ -25,6 +25,7 @@ guard:
   enabled: false
   listen_port: 18900
   upstream_addr: ""
+  fallback_proxy: ""
   allowed_countries: []
   fail_closed: true
   only_allowed_hosts: false

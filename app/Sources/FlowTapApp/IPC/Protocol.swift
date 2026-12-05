@@ -183,6 +183,7 @@ struct GuardConfig: Codable, Equatable, Sendable {
     var enabled: Bool
     var listenPort: Int
     var upstreamAddr: String
+    var fallbackProxy: String
     var allowedCountries: [String]
     var failClosed: Bool
     var onlyAllowedHosts: Bool
@@ -192,6 +193,7 @@ struct GuardConfig: Codable, Equatable, Sendable {
         enabled: false,
         listenPort: 18900,
         upstreamAddr: "",
+        fallbackProxy: "",
         allowedCountries: [],
         failClosed: true,
         onlyAllowedHosts: false,
@@ -205,6 +207,7 @@ struct GuardStatus: Codable, Equatable, Sendable {
     let listenAddr: String
     let listenError: String?
     let upstreamAddr: String
+    let fallbackProxy: String?
     let allowedCountries: [String]
     let failClosed: Bool
     let onlyAllowedHosts: Bool

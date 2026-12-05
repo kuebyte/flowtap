@@ -6,6 +6,8 @@ struct ProxyGuardView: View {
     let palette: FlowTapPalette
 
     @State private var upstreamInput: String = ""
+    @State private var fallbackProxyInput: String = ""
+    @State private var useFallbackProxy: Bool = false
     @State private var listenPortInput: String = "18900"
     @State private var onlyAllowedHosts: Bool = false
     @State private var hasSyncedFromDaemon = false
@@ -26,9 +28,10 @@ struct ProxyGuardView: View {
 
     private let clashSnippet = """
     listeners:
-      - name: flowtap-lock
+      - name: flowtap-us
         type: mixed
         port: 17890
+        listen: 127.0.0.1
         proxy: 你的干净VPS节点名
     """
 
@@ -534,7 +537,9 @@ struct ProxyGuardView: View {
                                     .background(Capsule().fill(palette.green.opacity(0.14)))
                             }
                         }
-                        Text("PAC 按需分流：仅受保护服务走 FlowTap，公司内网与普通网页直连零中转；退出自动恢复")
+                        Text(activeFallbackProxy.isEmpty
+                             ? "PAC 按需分流：仅受保护服务走 FlowTap，其余网站与局域网直连零中转；退出自动恢复"
+                             : "PAC 按需分流：AI 走 FlowTap，其余外网交给日常代理 \(activeFallbackProxy)，局域网直连；退出自动恢复")
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.mutedText)
                     }
@@ -570,7 +575,9 @@ struct ProxyGuardView: View {
                                     .background(Capsule().fill(palette.green.opacity(0.14)))
                             }
                         }
-                        Text("终端运行 claude、codex、pi、agy 或任意脚本全自动按服务分流，普通请求原样透传")
+                        Text(activeFallbackProxy.isEmpty
+                             ? "终端运行 claude、codex、pi、agy 或任意脚本全自动按服务分流，普通请求原样透传"
+                             : "终端运行 claude、codex、pi、agy 按服务走 AI 出口，普通外网请求自动转交日常代理 \(activeFallbackProxy)")
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.mutedText)
                     }
@@ -587,6 +594,10 @@ struct ProxyGuardView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
+
+                Rectangle().fill(palette.hairline).frame(height: 1)
+
+                nonAITrafficRow
 
                 if let notice = noticeText {
                     Rectangle().fill(palette.hairline).frame(height: 1)
@@ -877,7 +888,7 @@ struct ProxyGuardView: View {
         applyGuard(enabled: on ? true : (guardStatus?.enabled ?? false), countries: guardStatus?.allowedCountries ?? [], sysProxy: on)
         noticeIsError = false
         noticeShowSourceCopy = false
-        noticeText = on ? "已启用 PAC 按需分流（仅受保护服务走干净代理，公司内网与普通网页直连不经 FlowTap）" : "已恢复系统代理"
+        noticeText = on ? "已启用 PAC 按需分流（仅受保护服务走干净代理，其余直连不经 FlowTap）" : "已恢复系统代理"
     }
 
     private func toggleShellEnv(_ on: Bool) {
@@ -903,11 +914,199 @@ struct ProxyGuardView: View {
         }
     }
 
-    private func applyGuard(enabled: Bool, countries: [String], sysProxy: Bool) {
+    private var activeFallbackProxy: String {
+        (guardStatus?.fallbackProxy ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var nonAITrafficRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 7) {
+                        Text("非 AI 流量")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(palette.primaryText)
+                        if !activeFallbackProxy.isEmpty {
+                            Text(activeFallbackProxy)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(palette.blue)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(palette.blue.opacity(0.14)))
+                        }
+                    }
+                    Text(useFallbackProxy
+                         ? "其余外网交给日常代理（如 Clash 规则口 7897，国内直连、外网翻墙），离线自动回落直连"
+                         : "其余网站与局域网直连不经代理（仅需隔离 AI 流量时使用）")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.mutedText)
+                }
+
+                Spacer()
+
+                HStack(spacing: 2) {
+                    nonAIModePill(title: "直连", selected: !useFallbackProxy) {
+                        switchNonAIMode(useProxy: false)
+                    }
+                    nonAIModePill(title: "日常代理", selected: useFallbackProxy) {
+                        switchNonAIMode(useProxy: true)
+                    }
+                }
+                .padding(2)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.subtleBg))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(palette.hairline, lineWidth: 1))
+            }
+
+            if useFallbackProxy {
+                let emptyInput = fallbackProxyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                HStack(spacing: 8) {
+                    TextField("日常代理端口，如 127.0.0.1:7897", text: $fallbackProxyInput)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(palette.primaryText)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.triggerBg))
+                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(palette.triggerBorder, lineWidth: 1))
+                        .onSubmit {
+                            saveFallbackProxy()
+                        }
+
+                    Button("应用") {
+                        saveFallbackProxy()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.blue))
+                    .disabled(emptyInput)
+                    .opacity(emptyInput ? 0.5 : 1)
+                }
+
+                if !detectedProxies.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("快捷填入:")
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.mutedText)
+                        ForEach(detectedProxies) { item in
+                            let isCurrent = activeFallbackProxy == item.address
+                            Button {
+                                fallbackProxyInput = item.address
+                                saveFallbackProxy()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(isCurrent ? palette.blue : palette.green)
+                                        .frame(width: 5, height: 5)
+                                    Text("\(item.address) · \(item.label)")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                }
+                                .foregroundStyle(isCurrent ? palette.blue : palette.secondaryText)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule().fill(isCurrent ? palette.blue.opacity(0.14) : palette.triggerBg)
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        isCurrent ? palette.blue.opacity(0.4) : palette.hairline,
+                                        lineWidth: 1
+                                    )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+
+                Text("推荐搭配：Clash 切回「规则模式」（关系统代理/TUN），此处填 7897 负责日常外网；上方 AI 出口可配 Clash 专属口 17890 死锁纯净节点。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.mutedText)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func nonAIModePill(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: selected ? .medium : .regular))
+                .foregroundStyle(selected ? palette.primaryText : palette.mutedText)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                        .fill(selected ? palette.cardBg : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func preferredDailyProxy() -> String? {
+        if let clash = detectedProxies.first(where: { $0.address.hasSuffix(":7897") || $0.address.hasSuffix(":7890") }) {
+            return clash.address
+        }
+        return detectedProxies.first?.address
+    }
+
+    private func switchNonAIMode(useProxy: Bool) {
+        useFallbackProxy = useProxy
+        if !useProxy {
+            if !activeFallbackProxy.isEmpty {
+                applyGuard(
+                    enabled: guardStatus?.enabled ?? false,
+                    countries: guardStatus?.allowedCountries ?? [],
+                    sysProxy: guardStatus?.systemProxy ?? false,
+                    fallbackOverride: ""
+                )
+                noticeIsError = false
+                noticeShowSourceCopy = false
+                noticeText = "非 AI 流量已切换为直连（PAC 与终端普通请求不再经过日常代理）"
+            }
+            return
+        }
+        if fallbackProxyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let suggested = preferredDailyProxy() {
+            fallbackProxyInput = suggested
+        }
+        if !fallbackProxyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            saveFallbackProxy()
+        }
+    }
+
+    private func saveFallbackProxy() {
+        let trimmed = fallbackProxyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        useFallbackProxy = true
+        applyGuard(
+            enabled: guardStatus?.enabled ?? true,
+            countries: guardStatus?.allowedCountries ?? [],
+            sysProxy: guardStatus?.systemProxy ?? false,
+            fallbackOverride: trimmed
+        )
+        noticeIsError = false
+        noticeShowSourceCopy = false
+        noticeText = "已将非 AI 外网流量交给日常代理 \(trimmed)（局域网直连，代理离线自动回落直连）"
+    }
+
+    private func applyGuard(enabled: Bool, countries: [String], sysProxy: Bool, fallbackOverride: String? = nil) {
+        let effectiveFallback: String
+        if let fallbackOverride {
+            effectiveFallback = fallbackOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if useFallbackProxy {
+            effectiveFallback = fallbackProxyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            effectiveFallback = ""
+        }
         let cfg = GuardConfig(
             enabled: enabled,
             listenPort: currentPort,
             upstreamAddr: upstreamInput.trimmingCharacters(in: .whitespacesAndNewlines),
+            fallbackProxy: effectiveFallback,
             allowedCountries: countries,
             failClosed: true,
             onlyAllowedHosts: onlyAllowedHosts,
@@ -930,6 +1129,9 @@ struct ProxyGuardView: View {
         guard let g = guardStatus else { return }
         if force || !hasSyncedFromDaemon {
             upstreamInput = g.upstreamAddr
+            let fb = (g.fallbackProxy ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            fallbackProxyInput = fb
+            useFallbackProxy = !fb.isEmpty
             listenPortInput = "\(g.parsedPort)"
             onlyAllowedHosts = g.onlyAllowedHosts
             hasSyncedFromDaemon = true

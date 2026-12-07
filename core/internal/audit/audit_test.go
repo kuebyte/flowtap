@@ -312,7 +312,7 @@ func TestEngineAttributesGuardGatewayFlows(t *testing.T) {
 func TestEngineSkipsLoopbackProxyCoreEchoButKeepsDirectLeak(t *testing.T) {
 	rEngine := rules.NewProviderEngine(config.DefaultProviders(), nil)
 	dnsCache := sniffer.NewDNSCache(256, time.Minute)
-	dnsCache.Put(netip.MustParseAddr("220.181.174.161"), "update.googleapis.com", time.Minute)
+	dnsCache.Put(netip.MustParseAddr("220.181.174.161"), "generativelanguage.googleapis.com", time.Minute)
 	db, _ := geoip.Open("")
 	eng := NewEngine(proc.NewResolver(time.Second), dnsCache, rEngine, db, nil, "", nil)
 
@@ -349,7 +349,7 @@ func TestEngineSkipsLoopbackProxyCoreEchoButKeepsDirectLeak(t *testing.T) {
 	})
 
 	flows := eng.SnapshotFlows()
-	if len(flows) != 1 || flows[0].PathKind != PathDirect || flows[0].TargetDomain != "update.googleapis.com" {
+	if len(flows) != 1 || flows[0].PathKind != PathDirect || flows[0].TargetDomain != "generativelanguage.googleapis.com" {
 		t.Fatalf("expected only real direct leak captured, got %+v", flows)
 	}
 }

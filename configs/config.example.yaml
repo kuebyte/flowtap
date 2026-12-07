@@ -57,7 +57,13 @@ providers:
     domains:
       - "*.gemini.google.com"
       - "aistudio.google.com"
-      - "*.googleapis.com"
+      - "generativelanguage.googleapis.com"
+      - "aiplatform.googleapis.com"
+      - "aicode.googleapis.com"
+      - "daily-cloudcode-pa.googleapis.com"
+      - "cloudcode-pa.googleapis.com"
+      - "jetski-webchannel.googleapis.com"
+      - "oauth2.googleapis.com"
     enabled: true
     guard_enabled: true
 

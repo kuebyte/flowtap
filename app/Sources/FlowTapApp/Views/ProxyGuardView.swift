@@ -28,11 +28,11 @@ struct ProxyGuardView: View {
 
     private let clashSnippet = """
     listeners:
-      - name: flowtap-us
+      - name: flowtap-proxy
         type: mixed
         port: 17890
         listen: 127.0.0.1
-        proxy: 你的干净VPS节点名
+        proxy: 你的目标节点名
     """
 
     private var guardStatus: GuardStatus? {
@@ -538,8 +538,8 @@ struct ProxyGuardView: View {
                             }
                         }
                         Text(activeFallbackProxy.isEmpty
-                             ? "PAC 按需分流：仅受保护服务走 FlowTap，其余网站与局域网直连零中转；退出自动恢复"
-                             : "PAC 按需分流：AI 走 FlowTap，其余外网交给日常代理 \(activeFallbackProxy)，局域网直连；退出自动恢复")
+                             ? "通过 PAC 按需分流，仅受保护服务走 FlowTap，其余网站直连；退出自动恢复"
+                             : "通过 PAC 按需分流，受保护服务走 FlowTap，其余流量交给 \(activeFallbackProxy)，局域网直连")
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.mutedText)
                     }
@@ -576,8 +576,8 @@ struct ProxyGuardView: View {
                             }
                         }
                         Text(activeFallbackProxy.isEmpty
-                             ? "终端运行 claude、codex、pi、agy 或任意脚本全自动按服务分流，普通请求原样透传"
-                             : "终端运行 claude、codex、pi、agy 按服务走 AI 出口，普通外网请求自动转交日常代理 \(activeFallbackProxy)")
+                             ? "写入 ~/.zshrc，终端 CLI 与脚本自动按服务分流，其余请求保持直连"
+                             : "写入 ~/.zshrc，终端 CLI 按服务走防护出口，其余请求自动转交 \(activeFallbackProxy)")
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.mutedText)
                     }
@@ -659,7 +659,7 @@ struct ProxyGuardView: View {
                     Text("高级设置")
                         .font(.system(size: 12, weight: .medium))
                     if !showAdvanced {
-                        Text("转发/透传/熔断统计 · 防 Clash 规则分流 · flowtap-lock 内核硬锁")
+                        Text("分流统计 · 本地端口 · 严格模式 · 内核沙盒")
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.mutedText.opacity(0.8))
                     }
@@ -743,7 +743,7 @@ struct ProxyGuardView: View {
                             Text("高敏命令内核硬锁（flowtap-lock）")
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(palette.primaryText)
-                            Text("对极度敏感的命令行可用 `flowtap-lock claude` 启动，在内核层物理阻断直连与本地 DNS")
+                            Text("使用 `flowtap-lock <命令>` 启动，在内核层阻断直连与本地 DNS")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(palette.mutedText)
                         }
@@ -777,7 +777,7 @@ struct ProxyGuardView: View {
                     // Clash Dedicated Port Tip
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("防 Clash 规则模式分流成直连（推荐给干净节点开独立端口）")
+                            Text("独立监听端口示例（避免上游规则将受保护域名分流为直连）")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(palette.primaryText)
                             Spacer()
@@ -847,7 +847,7 @@ struct ProxyGuardView: View {
             defaults.set(false, forKey: "flowtap.guard.masterSavedShellEnv")
             noticeIsError = false
             noticeShowSourceCopy = false
-            noticeText = "已开启代理防护（仅受保护 AI 服务走干净代理，其余直连不受影响）"
+            noticeText = "已开启代理防护"
         } else {
             let wasSys = guardStatus?.systemProxy ?? false
             let wasShell = GuardLauncher.isShellEnvEnabled
@@ -860,7 +860,7 @@ struct ProxyGuardView: View {
             applyGuard(enabled: false, countries: guardStatus?.allowedCountries ?? [], sysProxy: false)
             noticeIsError = false
             noticeShowSourceCopy = false
-            noticeText = "已关闭代理防护并恢复系统代理与终端环境（已开终端自动直通不断网）"
+            noticeText = "已关闭代理防护，系统代理与终端环境已自动恢复"
         }
     }
 
@@ -888,7 +888,7 @@ struct ProxyGuardView: View {
         applyGuard(enabled: on ? true : (guardStatus?.enabled ?? false), countries: guardStatus?.allowedCountries ?? [], sysProxy: on)
         noticeIsError = false
         noticeShowSourceCopy = false
-        noticeText = on ? "已启用 PAC 按需分流（仅受保护服务走干净代理，其余直连不经 FlowTap）" : "已恢复系统代理"
+        noticeText = on ? "已开启系统代理按需分流" : "已恢复系统代理"
     }
 
     private func toggleShellEnv(_ on: Bool) {
@@ -906,7 +906,7 @@ struct ProxyGuardView: View {
             }
             noticeIsError = false
             noticeShowSourceCopy = on
-            noticeText = on ? "已写入全局终端代理环境，新开终端即生效（当前终端可运行 source ~/.zshrc）" : "已从 ~/.zshrc 移除 FlowTap 终端代理配置"
+            noticeText = on ? "已写入 ~/.zshrc，新开终端即生效" : "已移除 ~/.zshrc 中的代理配置"
         case .failure(let err):
             noticeIsError = true
             noticeShowSourceCopy = false
@@ -923,7 +923,7 @@ struct ProxyGuardView: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 7) {
-                        Text("非 AI 流量")
+                        Text("其余流量")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(palette.primaryText)
                         if !activeFallbackProxy.isEmpty {
@@ -936,8 +936,8 @@ struct ProxyGuardView: View {
                         }
                     }
                     Text(useFallbackProxy
-                         ? "其余外网交给日常代理（如 Clash 规则口 7897，国内直连、外网翻墙），离线自动回落直连"
-                         : "其余网站与局域网直连不经代理（仅需隔离 AI 流量时使用）")
+                         ? "未纳入防护的流量交给备用代理，离线自动回落直连"
+                         : "未纳入防护的网站与终端请求保持直连，不经过代理")
                         .font(.system(size: 11.5))
                         .foregroundStyle(palette.mutedText)
                 }
@@ -948,7 +948,7 @@ struct ProxyGuardView: View {
                     nonAIModePill(title: "直连", selected: !useFallbackProxy) {
                         switchNonAIMode(useProxy: false)
                     }
-                    nonAIModePill(title: "日常代理", selected: useFallbackProxy) {
+                    nonAIModePill(title: "备用代理", selected: useFallbackProxy) {
                         switchNonAIMode(useProxy: true)
                     }
                 }
@@ -960,7 +960,7 @@ struct ProxyGuardView: View {
             if useFallbackProxy {
                 let emptyInput = fallbackProxyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 HStack(spacing: 8) {
-                    TextField("日常代理端口，如 127.0.0.1:7897", text: $fallbackProxyInput)
+                    TextField("输入备用代理地址，如 127.0.0.1:7897", text: $fallbackProxyInput)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(palette.primaryText)
@@ -1022,7 +1022,7 @@ struct ProxyGuardView: View {
                     }
                 }
 
-                Text("推荐搭配：Clash 切回「规则模式」（关系统代理/TUN），此处填 7897 负责日常外网；上方 AI 出口可配 Clash 专属口 17890 死锁纯净节点。")
+                Text("适用于需要本地分流代理继续处理日常外网的场景；本机与局域网始终直连。")
                     .font(.system(size: 11))
                     .foregroundStyle(palette.mutedText)
             }
@@ -1065,7 +1065,7 @@ struct ProxyGuardView: View {
                 )
                 noticeIsError = false
                 noticeShowSourceCopy = false
-                noticeText = "非 AI 流量已切换为直连（PAC 与终端普通请求不再经过日常代理）"
+                noticeText = "其余流量已切换为直连"
             }
             return
         }
@@ -1090,7 +1090,7 @@ struct ProxyGuardView: View {
         )
         noticeIsError = false
         noticeShowSourceCopy = false
-        noticeText = "已将非 AI 外网流量交给日常代理 \(trimmed)（局域网直连，代理离线自动回落直连）"
+        noticeText = "已将其余流量指向 \(trimmed)"
     }
 
     private func applyGuard(enabled: Bool, countries: [String], sysProxy: Bool, fallbackOverride: String? = nil) {

@@ -78,7 +78,7 @@ struct RulesConfigView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         if showAddIgnoredField {
                             HStack(spacing: 8) {
-                                TextField("输入要忽略的域名，如 play.googleapis.com", text: $newIgnoredInput)
+                                TextField("输入要忽略的域名，如 statsig.anthropic.com", text: $newIgnoredInput)
                                     .textFieldStyle(.plain)
                                     .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(palette.primaryText)

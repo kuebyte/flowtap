@@ -1147,7 +1147,21 @@ final class AppStore {
         providers = [
             AIProvider(id: "claude", name: "Claude", domains: ["*.anthropic.com", "*.claude.ai", "*.claude.com", "*.claudeusercontent.com", "statsig.anthropic.com"]),
             AIProvider(id: "openai", name: "OpenAI", domains: ["*.openai.com", "*.chatgpt.com", "*.oaistatic.com", "*.oaiusercontent.com"]),
-            AIProvider(id: "gemini", name: "Gemini", domains: ["*.gemini.google.com", "aistudio.google.com", "*.googleapis.com"])
+            AIProvider(
+                id: "gemini",
+                name: "Gemini",
+                domains: [
+                    "*.gemini.google.com",
+                    "aistudio.google.com",
+                    "generativelanguage.googleapis.com",
+                    "aiplatform.googleapis.com",
+                    "aicode.googleapis.com",
+                    "daily-cloudcode-pa.googleapis.com",
+                    "cloudcode-pa.googleapis.com",
+                    "jetski-webchannel.googleapis.com",
+                    "oauth2.googleapis.com"
+                ]
+            )
         ]
 
         let now = Date()

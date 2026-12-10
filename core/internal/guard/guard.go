@@ -1024,12 +1024,13 @@ func (g *Gateway) servePAC(conn net.Conn) {
 	g.mu.RUnlock()
 
 	var providers []config.AIProvider
+	var ignored []config.DomainRule
 	if enabled && re != nil {
-		providers, _ = re.SnapshotProviders()
+		providers, ignored = re.SnapshotProviders()
 	} else {
 		fallbackProxy = ""
 	}
-	body := BuildPACScript(port, providers, fallbackProxy)
+	body := BuildPACScript(port, providers, ignored, fallbackProxy)
 	resp := fmt.Sprintf(
 		"HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\nCache-Control: no-store, no-cache, must-revalidate\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
 		len(body),

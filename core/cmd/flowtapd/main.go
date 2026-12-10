@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/kouxh/flowtap/core/internal/probe"
 	"github.com/kouxh/flowtap/core/internal/proc"
 	"github.com/kouxh/flowtap/core/internal/rules"
+	"github.com/kouxh/flowtap/core/internal/ruleset"
 	"github.com/kouxh/flowtap/core/internal/sniffer"
 )
 
@@ -91,18 +93,25 @@ func (d *daemonApp) statusPayload() ipc.StatusPayload {
 		guardSt = d.guardGateway.Status()
 	}
 
+	d.cfgMu.RLock()
+	rsVer := d.cfg.RulesetVersion
+	rsURL := d.cfg.RulesetURL
+	d.cfgMu.RUnlock()
+
 	return ipc.StatusPayload{
-		Monitoring:   d.auditEngine.IsMonitoring(),
-		GeoIPReady:   d.geoDB != nil && d.geoDB.HasDatabase(),
-		CaptureError: capErr,
-		Probe:        d.probeMgr.Snapshot(),
-		Guard:        guardSt,
+		Monitoring:     d.auditEngine.IsMonitoring(),
+		GeoIPReady:     d.geoDB != nil && d.geoDB.HasDatabase(),
+		CaptureError:   capErr,
+		RulesetVersion: rsVer,
+		RulesetURL:     rsURL,
+		Probe:          d.probeMgr.Snapshot(),
+		Guard:          guardSt,
 	}
 }
 
-func (d *daemonApp) Snapshot() (ipc.StatusPayload, []audit.FlowRecord, []config.AIProvider, []config.DomainRule) {
-	providers, ignored := d.rulesEngine.SnapshotProviders()
-	return d.statusPayload(), d.auditEngine.SnapshotFlows(), providers, ignored
+func (d *daemonApp) Snapshot() (ipc.StatusPayload, []audit.FlowRecord, []config.AIProvider, []config.DomainRule, []config.DomainRule) {
+	providers, ignoredDom, ignoredProc := d.rulesEngine.SnapshotAll()
+	return d.statusPayload(), d.auditEngine.SnapshotFlows(), providers, ignoredDom, ignoredProc
 }
 
 func (d *daemonApp) SetMonitoring(enabled bool) {
@@ -115,22 +124,73 @@ func (d *daemonApp) ProbeNow(ctx context.Context) ipc.StatusPayload {
 	return d.statusPayload()
 }
 
-func (d *daemonApp) UpdateProviders(providers []config.AIProvider, ignoredDomains []config.DomainRule) error {
+func (d *daemonApp) UpdateProviders(providers []config.AIProvider, ignoredDomains, ignoredProcesses []config.DomainRule) error {
 	cleanProvs := config.NormalizeProviders(providers)
-	d.auditEngine.UpdateProviders(cleanProvs, ignoredDomains)
+	d.cfgMu.Lock()
+	if ignoredProcesses == nil {
+		ignoredProcesses = d.cfg.IgnoredProcesses
+	}
+	d.cfg.Providers = cleanProvs
+	d.cfg.IgnoredDomains = ignoredDomains
+	d.cfg.IgnoredProcesses = ignoredProcesses
+	cfgCopy := d.cfg
+	d.cfgMu.Unlock()
+
+	d.auditEngine.UpdateRules(cleanProvs, ignoredDomains, ignoredProcesses)
 	if d.guardGateway != nil {
 		d.guardGateway.NotifyProvidersUpdated()
 	}
-	d.cfgMu.Lock()
-	d.cfg.Providers = cleanProvs
-	d.cfg.IgnoredDomains = ignoredDomains
-	cfgCopy := d.cfg
-	d.cfgMu.Unlock()
 
 	if d.cfgPath != "" {
 		return config.Save(d.cfgPath, cfgCopy)
 	}
 	return nil
+}
+
+func (d *daemonApp) UpdateRuleset(ctx context.Context, customURL string) (string, error) {
+	d.cfgMu.RLock()
+	targetURL := strings.TrimSpace(customURL)
+	if targetURL == "" {
+		targetURL = strings.TrimSpace(d.cfg.RulesetURL)
+	}
+	if targetURL == "" {
+		targetURL = config.DefaultRulesetURL
+	}
+	proxies := []string{d.cfg.Guard.UpstreamAddr, d.cfg.Guard.FallbackProxy, d.cfg.LocalProxyAddr}
+	existingProvs := d.cfg.Providers
+	ignoredDoms := d.cfg.IgnoredDomains
+	ignoredProcs := d.cfg.IgnoredProcesses
+	d.cfgMu.RUnlock()
+
+	rs, err := ruleset.FetchRemote(ctx, targetURL, proxies, config.DefaultRulesetCachePath())
+	if err != nil {
+		return "", err
+	}
+
+	merged, added, removedBlocked := ruleset.MergeIntoProviders(existingProvs, rs, ignoredDoms)
+
+	d.cfgMu.Lock()
+	d.cfg.Providers = merged
+	d.cfg.RulesetVersion = rs.Version
+	d.cfg.RulesetURL = targetURL
+	cfgCopy := d.cfg
+	d.cfgMu.Unlock()
+
+	d.auditEngine.UpdateRules(merged, ignoredDoms, ignoredProcs)
+	if d.guardGateway != nil {
+		d.guardGateway.NotifyProvidersUpdated()
+	}
+	if d.cfgPath != "" {
+		if saveErr := config.Save(d.cfgPath, cfgCopy); saveErr != nil {
+			return "", saveErr
+		}
+	}
+
+	log.Printf("ruleset updated to v%s (added=%d removed_blocked=%d url=%s)", rs.Version, added, removedBlocked, targetURL)
+	if added > 0 || removedBlocked > 0 {
+		return fmt.Sprintf("已更新至 v%s（新增 %d 条域名）", rs.Version, added), nil
+	}
+	return fmt.Sprintf("已是最新名单 v%s", rs.Version), nil
 }
 
 func (d *daemonApp) UpdateGuard(guardCfg config.GuardConfig) error {
@@ -222,9 +282,27 @@ func runDaemon(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// Load curated baseline or verified cached ruleset; automatically merge once when
+	// upgrading to a newer bundled/cached ruleset version (preserving all user customizations).
+	activeRS := ruleset.LoadCachedOrBaseline(config.DefaultRulesetCachePath())
+	if cfg.RulesetVersion == "" || cfg.RulesetVersion < activeRS.Version {
+		merged, added, removed := ruleset.MergeIntoProviders(cfg.Providers, activeRS, cfg.IgnoredDomains)
+		cfg.Providers = merged
+		cfg.RulesetVersion = activeRS.Version
+		if strings.TrimSpace(cfg.RulesetURL) == "" {
+			cfg.RulesetURL = config.DefaultRulesetURL
+		}
+		if err := config.Save(*cfgPath, cfg); err != nil {
+			log.Printf("persist upgraded ruleset v%s: %v", activeRS.Version, err)
+		} else {
+			log.Printf("applied curated ruleset v%s (added=%d removed_blocked=%d)", activeRS.Version, added, removed)
+		}
+	}
+
 	procResolver := proc.NewResolver(30 * time.Second)
 	dnsCache := sniffer.NewDNSCache(4096, 5*time.Minute)
 	rulesEngine := rules.NewProviderEngine(cfg.Providers, cfg.IgnoredDomains)
+	rulesEngine.UpdateRules(cfg.Providers, cfg.IgnoredDomains, cfg.IgnoredProcesses)
 	probeMgr := probe.NewManager(cfg.LocalProxyAddr, cfg.ClashAPIAddr, cfg.ClashAPISecret)
 	probeMgr.SetIgnoredProxyPort(uint16(cfg.Guard.ListenPort))
 

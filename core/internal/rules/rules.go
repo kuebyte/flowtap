@@ -1,6 +1,8 @@
 package rules
 
 import (
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -33,30 +35,37 @@ type MatchResult struct {
 type compiledProviderDomain struct {
 	provider config.AIProvider
 	pattern  string // normalized lowercase without trailing dot
-	wildcard bool
+	wildcard bool   // leading "*." suffix match
 	suffix   string
+	globRe   *regexp.Regexp // prefix/mid glob match (e.g. "*-aiplatform.googleapis.com")
 }
 
-type compiledIgnoredDomain struct {
+type compiledPattern struct {
 	pattern  string
 	wildcard bool
 	suffix   string
+	globRe   *regexp.Regexp
 }
 
 type Engine struct {
-	mu             sync.RWMutex
-	providers      []config.AIProvider
-	ignoredDomains []config.DomainRule
+	mu               sync.RWMutex
+	providers        []config.AIProvider
+	ignoredDomains   []config.DomainRule
+	ignoredProcesses []config.DomainRule
 
 	exactDomains    []compiledProviderDomain
 	wildcardDomains []compiledProviderDomain // sorted longest suffix first
-	exactIgnored    []compiledIgnoredDomain
-	wildcardIgnored []compiledIgnoredDomain
+	globDomains     []compiledProviderDomain // prefix/mid wildcards, sorted longest pattern first
+
+	exactIgnored     []compiledPattern
+	wildcardIgnored  []compiledPattern
+	globIgnored      []compiledPattern
+	ignoredProcRules []compiledPattern
 }
 
 func NewProviderEngine(providers []config.AIProvider, ignoredDomains []config.DomainRule) *Engine {
 	e := &Engine{}
-	e.UpdateProviders(providers, ignoredDomains)
+	e.UpdateRules(providers, ignoredDomains, nil)
 	return e
 }
 
@@ -80,12 +89,24 @@ func NewEngine(appRules []config.AppRule, domainRules []config.DomainRule) *Engi
 	return NewProviderEngine(config.DefaultProviders(), nil)
 }
 
+// UpdateProviders updates providers & ignoredDomains while keeping existing ignoredProcesses intact.
 func (e *Engine) UpdateProviders(providers []config.AIProvider, ignoredDomains []config.DomainRule) {
+	e.mu.RLock()
+	curProcs := make([]config.DomainRule, len(e.ignoredProcesses))
+	copy(curProcs, e.ignoredProcesses)
+	e.mu.RUnlock()
+	e.UpdateRules(providers, ignoredDomains, curProcs)
+}
+
+// UpdateRules atomically replaces providers, ignoredDomains, and ignoredProcesses.
+func (e *Engine) UpdateRules(providers []config.AIProvider, ignoredDomains, ignoredProcesses []config.DomainRule) {
 	provCopy := config.NormalizeProviders(providers)
 	ignCopy := make([]config.DomainRule, len(ignoredDomains))
 	copy(ignCopy, ignoredDomains)
+	procCopy := make([]config.DomainRule, len(ignoredProcesses))
+	copy(procCopy, ignoredProcesses)
 
-	var exact, wildcard []compiledProviderDomain
+	var exact, wildcard, globs []compiledProviderDomain
 	for _, p := range provCopy {
 		if !p.Enabled {
 			continue
@@ -95,7 +116,7 @@ func (e *Engine) UpdateProviders(providers []config.AIProvider, ignoredDomains [
 			if norm == "" {
 				continue
 			}
-			if strings.HasPrefix(norm, "*.") {
+			if isSuffixWildcard(norm) {
 				suffix := strings.TrimPrefix(norm, "*.")
 				if suffix == "" {
 					continue
@@ -106,6 +127,14 @@ func (e *Engine) UpdateProviders(providers []config.AIProvider, ignoredDomains [
 					wildcard: true,
 					suffix:   suffix,
 				})
+			} else if strings.Contains(norm, "*") {
+				if re := compileDomainGlob(norm); re != nil {
+					globs = append(globs, compiledProviderDomain{
+						provider: p,
+						pattern:  norm,
+						globRe:   re,
+					})
+				}
 			} else {
 				exact = append(exact, compiledProviderDomain{
 					provider: p,
@@ -118,20 +147,75 @@ func (e *Engine) UpdateProviders(providers []config.AIProvider, ignoredDomains [
 	sort.SliceStable(wildcard, func(i, j int) bool {
 		return len(wildcard[i].suffix) > len(wildcard[j].suffix)
 	})
+	sort.SliceStable(globs, func(i, j int) bool {
+		return len(globs[i].pattern) > len(globs[j].pattern)
+	})
 
-	exactIgn, wildcardIgn := compileIgnored(ignCopy)
+	exactIgn, wildcardIgn, globIgn := compileIgnoredDomains(ignCopy)
+	procIgn := compileIgnoredProcesses(procCopy)
 
 	e.mu.Lock()
 	e.providers = provCopy
 	e.ignoredDomains = ignCopy
+	e.ignoredProcesses = procCopy
 	e.exactDomains = exact
 	e.wildcardDomains = wildcard
+	e.globDomains = globs
 	e.exactIgnored = exactIgn
 	e.wildcardIgnored = wildcardIgn
+	e.globIgnored = globIgn
+	e.ignoredProcRules = procIgn
 	e.mu.Unlock()
 }
 
-func compileIgnored(list []config.DomainRule) (exact []compiledIgnoredDomain, wildcard []compiledIgnoredDomain) {
+func isSuffixWildcard(norm string) bool {
+	if !strings.HasPrefix(norm, "*.") {
+		return false
+	}
+	rest := strings.TrimPrefix(norm, "*.")
+	return rest != "" && !strings.Contains(rest, "*")
+}
+
+// compileDomainGlob converts a domain glob (e.g. "*-aiplatform.googleapis.com",
+// "aiplatform.*.rep.googleapis.com", "chatgpt-async-webps-prod-*.webpubsub.azure.com")
+// into an anchored label-safe regexp where each '*' matches [a-z0-9-]+ (never crossing dots).
+func compileDomainGlob(norm string) *regexp.Regexp {
+	parts := strings.Split(norm, "*")
+	var sb strings.Builder
+	sb.WriteString("^")
+	for i, part := range parts {
+		if i > 0 {
+			sb.WriteString("[a-z0-9-]+")
+		}
+		sb.WriteString(regexp.QuoteMeta(part))
+	}
+	sb.WriteString("$")
+	re, err := regexp.Compile(sb.String())
+	if err != nil {
+		return nil
+	}
+	return re
+}
+
+func compileProcessGlob(norm string) *regexp.Regexp {
+	parts := strings.Split(norm, "*")
+	var sb strings.Builder
+	sb.WriteString("^")
+	for i, part := range parts {
+		if i > 0 {
+			sb.WriteString(".*")
+		}
+		sb.WriteString(regexp.QuoteMeta(part))
+	}
+	sb.WriteString("$")
+	re, err := regexp.Compile(sb.String())
+	if err != nil {
+		return nil
+	}
+	return re
+}
+
+func compileIgnoredDomains(list []config.DomainRule) (exact, wildcard, globs []compiledPattern) {
 	for _, dr := range list {
 		if !dr.Enabled {
 			continue
@@ -140,20 +224,47 @@ func compileIgnored(list []config.DomainRule) (exact []compiledIgnoredDomain, wi
 		if norm == "" {
 			continue
 		}
-		if strings.HasPrefix(norm, "*.") {
+		if isSuffixWildcard(norm) {
 			suffix := strings.TrimPrefix(norm, "*.")
-			if suffix == "" {
-				continue
+			wildcard = append(wildcard, compiledPattern{pattern: norm, wildcard: true, suffix: suffix})
+		} else if strings.Contains(norm, "*") {
+			if re := compileDomainGlob(norm); re != nil {
+				globs = append(globs, compiledPattern{pattern: norm, globRe: re})
 			}
-			wildcard = append(wildcard, compiledIgnoredDomain{pattern: norm, wildcard: true, suffix: suffix})
 		} else {
-			exact = append(exact, compiledIgnoredDomain{pattern: norm})
+			exact = append(exact, compiledPattern{pattern: norm})
 		}
 	}
-	return exact, wildcard
+	return exact, wildcard, globs
+}
+
+func compileIgnoredProcesses(list []config.DomainRule) []compiledPattern {
+	out := make([]compiledPattern, 0, len(list))
+	for _, pr := range list {
+		if !pr.Enabled {
+			continue
+		}
+		norm := strings.ToLower(strings.TrimSpace(pr.Pattern))
+		if norm == "" {
+			continue
+		}
+		if strings.Contains(norm, "*") {
+			if re := compileProcessGlob(norm); re != nil {
+				out = append(out, compiledPattern{pattern: norm, globRe: re})
+			}
+		} else {
+			out = append(out, compiledPattern{pattern: norm})
+		}
+	}
+	return out
 }
 
 func (e *Engine) SnapshotProviders() ([]config.AIProvider, []config.DomainRule) {
+	provs, ignDom, _ := e.SnapshotAll()
+	return provs, ignDom
+}
+
+func (e *Engine) SnapshotAll() ([]config.AIProvider, []config.DomainRule, []config.DomainRule) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
@@ -163,9 +274,11 @@ func (e *Engine) SnapshotProviders() ([]config.AIProvider, []config.DomainRule) 
 		cp.Domains = append([]string(nil), p.Domains...)
 		provs[i] = cp
 	}
-	ign := make([]config.DomainRule, len(e.ignoredDomains))
-	copy(ign, e.ignoredDomains)
-	return provs, ign
+	ignDom := make([]config.DomainRule, len(e.ignoredDomains))
+	copy(ignDom, e.ignoredDomains)
+	ignProc := make([]config.DomainRule, len(e.ignoredProcesses))
+	copy(ignProc, e.ignoredProcesses)
+	return provs, ignDom, ignProc
 }
 
 func (e *Engine) IsIgnoredDomain(domain string) bool {
@@ -175,7 +288,46 @@ func (e *Engine) IsIgnoredDomain(domain string) bool {
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return matchIgnored(norm, e.exactIgnored, e.wildcardIgnored)
+	return matchIgnoredDomain(norm, e.exactIgnored, e.wildcardIgnored, e.globIgnored)
+}
+
+// IsIgnoredProcess returns true when the process name or binary basename matches an enabled
+// process-exclusion rule (e.g. Android Emulator "qemu-system-*", "netsimd", "emulator").
+func (e *Engine) IsIgnoredProcess(meta ProcessMeta) bool {
+	e.mu.RLock()
+	rules := e.ignoredProcRules
+	e.mu.RUnlock()
+	if len(rules) == 0 {
+		return false
+	}
+
+	candidates := make([]string, 0, 2)
+	if n := strings.ToLower(strings.TrimSpace(meta.Name)); n != "" {
+		candidates = append(candidates, n)
+	}
+	if p := strings.TrimSpace(meta.Path); p != "" {
+		base := strings.ToLower(filepath.Base(p))
+		if base != "" && base != "." && base != "/" {
+			candidates = append(candidates, base)
+		}
+	}
+	if len(candidates) == 0 {
+		return false
+	}
+
+	for _, c := range candidates {
+		for i := range rules {
+			r := &rules[i]
+			if r.globRe != nil {
+				if r.globRe.MatchString(c) {
+					return true
+				}
+			} else if c == r.pattern {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *Engine) MatchesMonitoredDomain(domain string) bool {
@@ -183,7 +335,7 @@ func (e *Engine) MatchesMonitoredDomain(domain string) bool {
 	return ok
 }
 
-// MatchProvider finds the enabled AIProvider responsible for domain (ignoring process identity).
+// MatchProvider finds the enabled AIProvider responsible for domain (user ignoredDomains always win).
 func (e *Engine) MatchProvider(domain string) (config.AIProvider, bool) {
 	norm := normalizeDomain(domain)
 	if norm == "" {
@@ -191,7 +343,10 @@ func (e *Engine) MatchProvider(domain string) (config.AIProvider, bool) {
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if hit := matchCompiledProvider(norm, e.exactDomains, e.wildcardDomains); hit != nil {
+	if matchIgnoredDomain(norm, e.exactIgnored, e.wildcardIgnored, e.globIgnored) {
+		return config.AIProvider{}, false
+	}
+	if hit := matchCompiledProvider(norm, e.exactDomains, e.wildcardDomains, e.globDomains); hit != nil {
 		return hit.provider, true
 	}
 	return config.AIProvider{}, false
@@ -206,22 +361,25 @@ func (e *Engine) MatchGuardProvider(domain string) (config.AIProvider, bool) {
 	return p, true
 }
 
-// Match classifies a network connection by AI Provider domain regardless of client process
-// (pi, codex, claude, Chrome, Antigravity, Python, curl, etc.).
-func (e *Engine) Match(_ ProcessMeta, domain string) MatchResult {
+// Match classifies a network connection by AI Provider domain unless suppressed by ignoredProcesses
+// or ignoredDomains.
+func (e *Engine) Match(proc ProcessMeta, domain string) MatchResult {
 	norm := normalizeDomain(domain)
 	if norm == "" {
+		return MatchResult{}
+	}
+	if e.IsIgnoredProcess(proc) {
 		return MatchResult{}
 	}
 
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	if matchIgnored(norm, e.exactIgnored, e.wildcardIgnored) {
+	if matchIgnoredDomain(norm, e.exactIgnored, e.wildcardIgnored, e.globIgnored) {
 		return MatchResult{}
 	}
 
-	hit := matchCompiledProvider(norm, e.exactDomains, e.wildcardDomains)
+	hit := matchCompiledProvider(norm, e.exactDomains, e.wildcardDomains, e.globDomains)
 	if hit == nil {
 		return MatchResult{}
 	}
@@ -233,7 +391,7 @@ func (e *Engine) Match(_ ProcessMeta, domain string) MatchResult {
 	}
 }
 
-func matchCompiledProvider(normDom string, exact, wildcard []compiledProviderDomain) *compiledProviderDomain {
+func matchCompiledProvider(normDom string, exact, wildcard, globs []compiledProviderDomain) *compiledProviderDomain {
 	for i := range exact {
 		if normDom == exact[i].pattern {
 			return &exact[i]
@@ -245,10 +403,15 @@ func matchCompiledProvider(normDom string, exact, wildcard []compiledProviderDom
 			return dr
 		}
 	}
+	for i := range globs {
+		if globs[i].globRe != nil && globs[i].globRe.MatchString(normDom) {
+			return &globs[i]
+		}
+	}
 	return nil
 }
 
-func matchIgnored(normDom string, exact, wildcard []compiledIgnoredDomain) bool {
+func matchIgnoredDomain(normDom string, exact, wildcard, globs []compiledPattern) bool {
 	for i := range exact {
 		if normDom == exact[i].pattern {
 			return true
@@ -257,6 +420,11 @@ func matchIgnored(normDom string, exact, wildcard []compiledIgnoredDomain) bool 
 	for i := range wildcard {
 		dr := &wildcard[i]
 		if normDom == dr.suffix || strings.HasSuffix(normDom, "."+dr.suffix) {
+			return true
+		}
+	}
+	for i := range globs {
+		if globs[i].globRe != nil && globs[i].globRe.MatchString(normDom) {
 			return true
 		}
 	}

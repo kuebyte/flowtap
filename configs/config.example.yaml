@@ -67,5 +67,23 @@ providers:
     enabled: true
     guard_enabled: true
 
-# Ignored domains (never reported or counted as direct leaks)
+# Standalone AI domain ruleset (hot-updatable via UI or IPC update_ruleset)
+ruleset_url: https://raw.githubusercontent.com/kuebyte/flowtap/main/rulesets/ai-domains.json
+
+# Ignored domains (never reported, guarded, or counted as direct leaks)
 ignored_domains: []
+
+# Ignored processes (suppressed from monitoring & direct-leak alerts, e.g. Android Emulator)
+ignored_processes:
+  - id: ign-proc-1
+    pattern: "qemu-system-*"
+    enabled: true
+  - id: ign-proc-2
+    pattern: "netsimd"
+    enabled: true
+  - id: ign-proc-3
+    pattern: "emulator"
+    enabled: true
+  - id: ign-proc-4
+    pattern: "emulator-*"
+    enabled: true

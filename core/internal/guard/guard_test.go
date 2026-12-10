@@ -679,6 +679,25 @@ func TestGatewayFallbackProxyPACAndRouting(t *testing.T) {
 		t.Fatalf("unexpected PAC with fallback:\n%s", pac)
 	}
 
+	// Verify BuildPACScript compiles prefix/mid globs into anchored regex and excludes ignoredDomains.
+	globPAC := BuildPACScript(
+		port,
+		[]config.AIProvider{{
+			ID:           "gemini",
+			Name:         "Gemini",
+			Domains:      []string{"*-aiplatform.googleapis.com", "aiplatform.*.rep.googleapis.com", "oauth2.googleapis.com"},
+			Enabled:      true,
+			GuardEnabled: true,
+		}},
+		[]config.DomainRule{{ID: "ign1", Pattern: "oauth2.googleapis.com", Enabled: true}},
+		fbAddr,
+	)
+	if !strings.Contains(globPAC, `/^[a-z0-9-]+-aiplatform\.googleapis\.com$/.test(h)`) ||
+		!strings.Contains(globPAC, `/^aiplatform\.[a-z0-9-]+\.rep\.googleapis\.com$/.test(h)`) ||
+		!strings.Contains(globPAC, `var ignored = h === "oauth2.googleapis.com";`) {
+		t.Fatalf("unexpected glob/ignored PAC:\n%s", globPAC)
+	}
+
 	// 3. Route decision: AI -> aiAddr, public non-AI -> passthrough via fbAddr, private LAN -> direct passthrough ("").
 	act1, up1, _ := gw.resolveRoute("api.anthropic.com")
 	if act1 != routeActionForward || up1 != aiAddr {

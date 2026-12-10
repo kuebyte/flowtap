@@ -64,10 +64,13 @@ type Config struct {
 	InterfaceSpec        string       `yaml:"interface_spec" json:"interfaceSpec"`
 	ProbeIntervalSeconds int          `yaml:"probe_interval_seconds" json:"probeIntervalSeconds"`
 	Guard                GuardConfig  `yaml:"guard" json:"guard"`
+	RulesetURL           string       `yaml:"ruleset_url,omitempty" json:"rulesetUrl,omitempty"`
+	RulesetVersion       string       `yaml:"ruleset_version,omitempty" json:"rulesetVersion,omitempty"`
 	Providers            []AIProvider `yaml:"providers" json:"providers"`
 	AppRules             []AppRule    `yaml:"app_rules,omitempty" json:"appRules,omitempty"`
 	DomainRules          []DomainRule `yaml:"domain_rules,omitempty" json:"domainRules,omitempty"`
 	IgnoredDomains       []DomainRule `yaml:"ignored_domains" json:"ignoredDomains"`
+	IgnoredProcesses     []DomainRule `yaml:"ignored_processes" json:"ignoredProcesses"`
 }
 
 const (
@@ -75,6 +78,7 @@ const (
 	defaultInterfaceSpec        = "auto"
 	defaultProbeIntervalSeconds = 30
 	DefaultGuardListenPort      = 18900
+	DefaultRulesetURL           = "https://raw.githubusercontent.com/kuebyte/flowtap/main/rulesets/ai-domains.json"
 )
 
 func configDir() string {
@@ -88,6 +92,21 @@ func configDir() string {
 // DefaultConfigPath returns ~/.config/flowtap/config.yaml.
 func DefaultConfigPath() string {
 	return filepath.Join(configDir(), "config.yaml")
+}
+
+// DefaultRulesetCachePath returns ~/.config/flowtap/ruleset-cache.json.
+func DefaultRulesetCachePath() string {
+	return filepath.Join(configDir(), "ruleset-cache.json")
+}
+
+// DefaultIgnoredProcesses returns default noisy VM/emulator processes suppressed from monitoring & leak alerts.
+func DefaultIgnoredProcesses() []DomainRule {
+	return []DomainRule{
+		{ID: "ign-proc-1", Pattern: "qemu-system-*", Enabled: true},
+		{ID: "ign-proc-2", Pattern: "netsimd", Enabled: true},
+		{ID: "ign-proc-3", Pattern: "emulator", Enabled: true},
+		{ID: "ign-proc-4", Pattern: "emulator-*", Enabled: true},
+	}
 }
 
 // DefaultProviders returns the built-in AI vendor provider definitions.
@@ -146,8 +165,10 @@ func Default() Config {
 			OnlyAllowedHosts: false,
 			SystemProxy:      false,
 		},
-		Providers:      DefaultProviders(),
-		IgnoredDomains: []DomainRule{},
+		RulesetURL:       DefaultRulesetURL,
+		Providers:        DefaultProviders(),
+		IgnoredDomains:   []DomainRule{},
+		IgnoredProcesses: DefaultIgnoredProcesses(),
 	}
 }
 
@@ -170,6 +191,7 @@ func Load(path string) (Config, error) {
 
 	cfg := Default()
 	cfg.Providers = nil
+	cfg.IgnoredProcesses = nil
 	if len(bytes.TrimSpace(data)) > 0 {
 		if err := yaml.Unmarshal(data, &cfg); err != nil {
 			return Config{}, fmt.Errorf("parse config %q: %w", path, err)
@@ -177,6 +199,12 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.Providers == nil {
 		cfg.Providers = DefaultProviders()
+	}
+	if cfg.IgnoredProcesses == nil {
+		cfg.IgnoredProcesses = DefaultIgnoredProcesses()
+	}
+	if strings.TrimSpace(cfg.RulesetURL) == "" {
+		cfg.RulesetURL = DefaultRulesetURL
 	}
 
 	normalize(&cfg)

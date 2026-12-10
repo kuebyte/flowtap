@@ -17,39 +17,46 @@ import (
 )
 
 type StatusPayload struct {
-	Monitoring   bool           `json:"monitoring"`
-	GeoIPReady   bool           `json:"geoipReady"`
-	CaptureError string         `json:"captureError,omitempty"`
-	Probe        probe.Snapshot `json:"probe"`
-	Guard        guard.Status   `json:"guard"`
+	Monitoring     bool           `json:"monitoring"`
+	GeoIPReady     bool           `json:"geoipReady"`
+	CaptureError   string         `json:"captureError,omitempty"`
+	RulesetVersion string         `json:"rulesetVersion,omitempty"`
+	RulesetURL     string         `json:"rulesetUrl,omitempty"`
+	Probe          probe.Snapshot `json:"probe"`
+	Guard          guard.Status   `json:"guard"`
 }
 
 type EventMessage struct {
-	Type           string              `json:"type"`
-	ID             string              `json:"id,omitempty"`
-	OK             *bool               `json:"ok,omitempty"`
-	Error          string              `json:"error,omitempty"`
-	Status         *StatusPayload      `json:"status,omitempty"`
-	Flow           *audit.FlowRecord   `json:"flow,omitempty"`
-	Flows          []audit.FlowRecord  `json:"flows,omitempty"`
-	Providers      []config.AIProvider `json:"providers,omitempty"`
-	IgnoredDomains []config.DomainRule `json:"ignoredDomains,omitempty"`
+	Type             string              `json:"type"`
+	ID               string              `json:"id,omitempty"`
+	OK               *bool               `json:"ok,omitempty"`
+	Message          string              `json:"message,omitempty"`
+	Error            string              `json:"error,omitempty"`
+	Status           *StatusPayload      `json:"status,omitempty"`
+	Flow             *audit.FlowRecord   `json:"flow,omitempty"`
+	Flows            []audit.FlowRecord  `json:"flows,omitempty"`
+	Providers        []config.AIProvider `json:"providers,omitempty"`
+	IgnoredDomains   []config.DomainRule `json:"ignoredDomains,omitempty"`
+	IgnoredProcesses []config.DomainRule `json:"ignoredProcesses,omitempty"`
 }
 
 type ClientRequest struct {
-	ID             string              `json:"id"`
-	Method         string              `json:"method"`
-	Enabled        *bool               `json:"enabled,omitempty"`
-	Providers      []config.AIProvider `json:"providers,omitempty"`
-	IgnoredDomains []config.DomainRule `json:"ignoredDomains,omitempty"`
-	Guard          *config.GuardConfig `json:"guard,omitempty"`
+	ID               string              `json:"id"`
+	Method           string              `json:"method"`
+	Enabled          *bool               `json:"enabled,omitempty"`
+	Providers        []config.AIProvider `json:"providers,omitempty"`
+	IgnoredDomains   []config.DomainRule `json:"ignoredDomains,omitempty"`
+	IgnoredProcesses []config.DomainRule `json:"ignoredProcesses,omitempty"`
+	Guard            *config.GuardConfig `json:"guard,omitempty"`
+	RulesetURL       string              `json:"rulesetUrl,omitempty"`
 }
 
 type Handler interface {
-	Snapshot() (StatusPayload, []audit.FlowRecord, []config.AIProvider, []config.DomainRule)
+	Snapshot() (StatusPayload, []audit.FlowRecord, []config.AIProvider, []config.DomainRule, []config.DomainRule)
 	SetMonitoring(enabled bool)
 	ProbeNow(ctx context.Context) StatusPayload
-	UpdateProviders(providers []config.AIProvider, ignoredDomains []config.DomainRule) error
+	UpdateProviders(providers []config.AIProvider, ignoredDomains []config.DomainRule, ignoredProcesses []config.DomainRule) error
+	UpdateRuleset(ctx context.Context, customURL string) (string, error)
 	UpdateGuard(guardCfg config.GuardConfig) error
 	ProbeGuard(ctx context.Context) StatusPayload
 	ClearFlows()
@@ -137,13 +144,14 @@ func (s *Server) BroadcastStatus(status StatusPayload) {
 }
 
 func (s *Server) BroadcastSnapshot() {
-	st, flows, providers, ignored := s.handler.Snapshot()
+	st, flows, providers, ignoredDom, ignoredProc := s.handler.Snapshot()
 	s.broadcast(EventMessage{
-		Type:           "snapshot",
-		Status:         &st,
-		Flows:          flows,
-		Providers:      providers,
-		IgnoredDomains: ignored,
+		Type:             "snapshot",
+		Status:           &st,
+		Flows:            flows,
+		Providers:        providers,
+		IgnoredDomains:   ignoredDom,
+		IgnoredProcesses: ignoredProc,
 	})
 }
 
@@ -198,13 +206,14 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn) {
 	}()
 
 	// Push full initial snapshot immediately on connect
-	st, flows, providers, ignored := s.handler.Snapshot()
+	st, flows, providers, ignoredDom, ignoredProc := s.handler.Snapshot()
 	if line, err := encodeLine(EventMessage{
-		Type:           "snapshot",
-		Status:         &st,
-		Flows:          flows,
-		Providers:      providers,
-		IgnoredDomains: ignored,
+		Type:             "snapshot",
+		Status:           &st,
+		Flows:            flows,
+		Providers:        providers,
+		IgnoredDomains:   ignoredDom,
+		IgnoredProcesses: ignoredProc,
 	}); err == nil {
 		select {
 		case sub.ch <- line:
@@ -241,7 +250,7 @@ func (s *Server) dispatchRequest(ctx context.Context, sub *clientSub, req Client
 		}
 		s.handler.SetMonitoring(*req.Enabled)
 		s.sendAck(sub, req.ID, true, "")
-		st, _, _, _ := s.handler.Snapshot()
+		st, _, _, _, _ := s.handler.Snapshot()
 		s.BroadcastStatus(st)
 
 	case "probe_now":
@@ -252,12 +261,23 @@ func (s *Server) dispatchRequest(ctx context.Context, sub *clientSub, req Client
 		}()
 
 	case "update_providers", "update_rules":
-		if err := s.handler.UpdateProviders(req.Providers, req.IgnoredDomains); err != nil {
+		if err := s.handler.UpdateProviders(req.Providers, req.IgnoredDomains, req.IgnoredProcesses); err != nil {
 			s.sendAck(sub, req.ID, false, err.Error())
 			return
 		}
 		s.sendAck(sub, req.ID, true, "")
 		s.BroadcastSnapshot()
+
+	case "update_ruleset":
+		go func() {
+			msg, err := s.handler.UpdateRuleset(ctx, req.RulesetURL)
+			if err != nil {
+				s.sendAck(sub, req.ID, false, err.Error())
+				return
+			}
+			s.sendAckWithMessage(sub, req.ID, true, msg, "")
+			s.BroadcastSnapshot()
+		}()
 
 	case "update_guard":
 		if req.Guard == nil {
@@ -269,7 +289,7 @@ func (s *Server) dispatchRequest(ctx context.Context, sub *clientSub, req Client
 			return
 		}
 		s.sendAck(sub, req.ID, true, "")
-		st, _, _, _ := s.handler.Snapshot()
+		st, _, _, _, _ := s.handler.Snapshot()
 		s.BroadcastStatus(st)
 
 	case "probe_guard":
@@ -294,11 +314,16 @@ func (s *Server) dispatchRequest(ctx context.Context, sub *clientSub, req Client
 }
 
 func (s *Server) sendAck(sub *clientSub, id string, ok bool, errMsg string) {
+	s.sendAckWithMessage(sub, id, ok, "", errMsg)
+}
+
+func (s *Server) sendAckWithMessage(sub *clientSub, id string, ok bool, message, errMsg string) {
 	line, err := encodeLine(EventMessage{
-		Type:  "ack",
-		ID:    id,
-		OK:    &ok,
-		Error: errMsg,
+		Type:    "ack",
+		ID:      id,
+		OK:      &ok,
+		Message: message,
+		Error:   errMsg,
 	})
 	if err != nil {
 		return

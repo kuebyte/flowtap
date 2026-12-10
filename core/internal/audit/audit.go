@@ -375,14 +375,24 @@ func (e *Engine) SnapshotFlows() []FlowRecord {
 }
 
 func (e *Engine) UpdateProviders(providers []config.AIProvider, ignoredDomains []config.DomainRule) {
-	e.rulesEngine.UpdateProviders(providers, ignoredDomains)
+	_, _, curProcs := e.rulesEngine.SnapshotAll()
+	e.UpdateRules(providers, ignoredDomains, curProcs)
+}
 
-	// Immediately prune any existing flows that are now ignored or no longer match any enabled provider.
+func (e *Engine) UpdateRules(providers []config.AIProvider, ignoredDomains, ignoredProcesses []config.DomainRule) {
+	e.rulesEngine.UpdateRules(providers, ignoredDomains, ignoredProcesses)
+
+	// Immediately prune any existing flows that are now ignored (by process or domain)
+	// or no longer match any enabled provider.
 	e.mu.Lock()
 	keptOrder := make([]string, 0, len(e.flowOrder))
 	for _, id := range e.flowOrder {
 		rec, ok := e.flowByID[id]
 		if !ok {
+			continue
+		}
+		if e.rulesEngine.IsIgnoredProcess(rules.ProcessMeta{Name: rec.ProcessName, CommandLine: rec.CommandLine}) {
+			delete(e.flowByID, id)
 			continue
 		}
 		if e.rulesEngine.IsIgnoredDomain(rec.TargetDomain) {

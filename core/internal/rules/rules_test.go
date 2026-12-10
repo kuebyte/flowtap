@@ -106,3 +106,77 @@ func TestProviderSpecificityAndConcurrency(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestDomainGlobsAndIgnoredProcesses(t *testing.T) {
+	provs := []config.AIProvider{
+		{
+			ID:           "gemini",
+			Name:         "Gemini",
+			Domains:      []string{"*-aiplatform.googleapis.com", "aiplatform.*.rep.googleapis.com", "*-cloudcode-pa.googleapis.com", "oauth2.googleapis.com"},
+			Enabled:      true,
+			GuardEnabled: true,
+		},
+		{
+			ID:           "openai",
+			Name:         "OpenAI",
+			Domains:      []string{"chatgpt-async-webps-prod-*.webpubsub.azure.com"},
+			Enabled:      true,
+			GuardEnabled: true,
+		},
+	}
+	ignDoms := []config.DomainRule{
+		{ID: "d1", Pattern: "oauth2.googleapis.com", Enabled: true},
+	}
+	ignProcs := config.DefaultIgnoredProcesses()
+
+	eng := NewProviderEngine(provs, ignDoms)
+	eng.UpdateRules(provs, ignDoms, ignProcs)
+
+	// 1. Prefix / mid-label globs match regional Vertex, Cloud Code, and OpenAI Web PubSub accurately.
+	for _, tc := range []struct {
+		dom  string
+		want string
+	}{
+		{"us-central1-aiplatform.googleapis.com", "gemini"},
+		{"aiplatform.us.rep.googleapis.com", "gemini"},
+		{"daily-cloudcode-pa.googleapis.com", "gemini"},
+		{"chatgpt-async-webps-prod-eastus-01.webpubsub.azure.com", "openai"},
+	} {
+		res := eng.Match(ProcessMeta{Name: "agy"}, tc.dom)
+		if !res.Matched || res.ProviderID != tc.want {
+			t.Fatalf("expected %q to match %q, got %+v", tc.dom, tc.want, res)
+		}
+		if p, ok := eng.MatchGuardProvider(tc.dom); !ok || p.ID != tc.want {
+			t.Fatalf("expected guard match for %q -> %q, got ok=%v p=%+v", tc.dom, tc.want, ok, p)
+		}
+	}
+
+	// 2. Glob MUST NOT cross dot boundaries or match unrelated googleapis hosts.
+	for _, bad := range []string{
+		"a.b-aiplatform.googleapis.com",
+		"safebrowsing.googleapis.com",
+		"android.googleapis.com",
+		"optimizationguide-pa.googleapis.com",
+	} {
+		if res := eng.Match(ProcessMeta{Name: "Chrome"}, bad); res.Matched {
+			t.Fatalf("unexpected match for unrelated host %q: %+v", bad, res)
+		}
+	}
+
+	// 3. Ignored domain ALWAYS overrides MatchProvider & MatchGuardProvider too.
+	if _, ok := eng.MatchGuardProvider("oauth2.googleapis.com"); ok {
+		t.Fatal("ignored domain oauth2.googleapis.com should be excluded from guard too")
+	}
+
+	// 4. Ignored processes (Android Emulator: qemu-system-aarch64, netsimd, emulator) are suppressed!
+	for _, noisyProc := range []ProcessMeta{
+		{Name: "qemu-system-aarch64"},
+		{Name: "netsimd"},
+		{Name: "emulator", Path: "/Users/test/Library/Android/sdk/emulator/emulator"},
+		{Name: "wrapper", Path: "/opt/android/qemu-system-x86_64"},
+	} {
+		if res := eng.Match(noisyProc, "us-central1-aiplatform.googleapis.com"); res.Matched {
+			t.Fatalf("expected noisy emulator process %+v suppressed, got %+v", noisyProc, res)
+		}
+	}
+}

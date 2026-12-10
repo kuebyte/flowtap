@@ -14,23 +14,30 @@ import (
 )
 
 type fakeHandler struct {
-	monitoring bool
-	flows      []audit.FlowRecord
-	providers  []config.AIProvider
-	ignored    []config.DomainRule
+	monitoring   bool
+	flows        []audit.FlowRecord
+	providers    []config.AIProvider
+	ignored      []config.DomainRule
+	ignoredProcs []config.DomainRule
 }
 
-func (f *fakeHandler) Snapshot() (StatusPayload, []audit.FlowRecord, []config.AIProvider, []config.DomainRule) {
-	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}, f.flows, f.providers, f.ignored
+func (f *fakeHandler) Snapshot() (StatusPayload, []audit.FlowRecord, []config.AIProvider, []config.DomainRule, []config.DomainRule) {
+	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}, f.flows, f.providers, f.ignored, f.ignoredProcs
 }
 func (f *fakeHandler) SetMonitoring(enabled bool) { f.monitoring = enabled }
 func (f *fakeHandler) ProbeNow(ctx context.Context) StatusPayload {
 	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}
 }
-func (f *fakeHandler) UpdateProviders(p []config.AIProvider, ign []config.DomainRule) error {
+func (f *fakeHandler) UpdateProviders(p []config.AIProvider, ign, ignProcs []config.DomainRule) error {
 	f.providers = p
 	f.ignored = ign
+	if ignProcs != nil {
+		f.ignoredProcs = ignProcs
+	}
 	return nil
+}
+func (f *fakeHandler) UpdateRuleset(ctx context.Context, customURL string) (string, error) {
+	return "已是最新规则名单", nil
 }
 func (f *fakeHandler) UpdateGuard(g config.GuardConfig) error { return nil }
 func (f *fakeHandler) ProbeGuard(ctx context.Context) StatusPayload {

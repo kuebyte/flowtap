@@ -11,17 +11,17 @@ import (
 // script that routes ONLY enabled & guarded services through FlowTap's local
 // Guard Gateway (strictly without DIRECT fallback).
 //
-// For non-AI traffic:
-//   - If fallbackProxy is empty, all other traffic returns "DIRECT" (zero proxy hop).
-//   - If fallbackProxy is set (e.g. Clash Rule-mode port "127.0.0.1:7897"), local/LAN
-//     hosts still return "DIRECT", while other hosts return "PROXY <addr>; DIRECT" so
-//     browsers can reach general foreign sites via Clash Rule Mode while keeping AI
-//     traffic isolated on FlowTap's Guard Gateway.
-func BuildPACScript(listenPort int, providers []config.AIProvider, fallbackProxy string) string {
-	var exact []string
-	var wildcards []string
+// Supported domain pattern types:
+//   - exact: "generativelanguage.googleapis.com"
+//   - suffix wildcard: "*.anthropic.com" (matches apex + subdomains)
+//   - prefix/mid glob: "*-aiplatform.googleapis.com", "aiplatform.*.rep.googleapis.com"
+//
+// User-ignored domains are excluded before guarded matching so exclusions always win.
+func BuildPACScript(listenPort int, providers []config.AIProvider, ignoredDomains []config.DomainRule, fallbackProxy string) string {
+	var exact, wildcards, globs []string
 	seenExact := make(map[string]struct{})
 	seenWild := make(map[string]struct{})
+	seenGlob := make(map[string]struct{})
 
 	for _, p := range providers {
 		if !p.Enabled || !p.GuardEnabled {
@@ -32,14 +32,16 @@ func BuildPACScript(listenPort int, providers []config.AIProvider, fallbackProxy
 			if d == "" {
 				continue
 			}
-			if strings.HasPrefix(d, "*.") {
+			if isPACSimpleSuffix(d) {
 				suffix := strings.TrimPrefix(d, "*.")
-				if suffix == "" {
-					continue
-				}
 				if _, dup := seenWild[suffix]; !dup {
 					seenWild[suffix] = struct{}{}
 					wildcards = append(wildcards, suffix)
+				}
+			} else if strings.Contains(d, "*") {
+				if _, dup := seenGlob[d]; !dup {
+					seenGlob[d] = struct{}{}
+					globs = append(globs, d)
 				}
 			} else {
 				if _, dup := seenExact[d]; !dup {
@@ -47,6 +49,24 @@ func BuildPACScript(listenPort int, providers []config.AIProvider, fallbackProxy
 					exact = append(exact, d)
 				}
 			}
+		}
+	}
+
+	var ignExact, ignWild, ignGlob []string
+	for _, dr := range ignoredDomains {
+		if !dr.Enabled {
+			continue
+		}
+		d := strings.TrimRight(strings.ToLower(strings.TrimSpace(dr.Pattern)), ".")
+		if d == "" {
+			continue
+		}
+		if isPACSimpleSuffix(d) {
+			ignWild = append(ignWild, strings.TrimPrefix(d, "*."))
+		} else if strings.Contains(d, "*") {
+			ignGlob = append(ignGlob, d)
+		} else {
+			ignExact = append(ignExact, d)
 		}
 	}
 
@@ -61,17 +81,23 @@ func BuildPACScript(listenPort int, providers []config.AIProvider, fallbackProxy
 	sb.WriteString("    h = h.slice(0, -1);\n")
 	sb.WriteString("  }\n")
 
-	if len(exact) > 0 || len(wildcards) > 0 {
+	if len(ignExact) > 0 || len(ignWild) > 0 || len(ignGlob) > 0 {
+		sb.WriteString("  var ignored = ")
+		sb.WriteString(strings.Join(buildPACConditions(ignExact, ignWild, ignGlob), " ||\n    "))
+		sb.WriteString(";\n")
+		sb.WriteString("  if (ignored) {\n")
+		if fallbackDirective != "" {
+			sb.WriteString("    if (isPlainHostName(h) || h === \"localhost\" || h === \"127.0.0.1\" || h === \"::1\" || dnsDomainIs(h, \".local\") || /^(10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.)/.test(h)) return \"DIRECT\";\n")
+			sb.WriteString(fmt.Sprintf("    return %q;\n", fallbackDirective))
+		} else {
+			sb.WriteString("    return \"DIRECT\";\n")
+		}
+		sb.WriteString("  }\n")
+	}
+
+	if len(exact) > 0 || len(wildcards) > 0 || len(globs) > 0 {
 		sb.WriteString("  var guarded = ")
-		conds := make([]string, 0, len(exact)+len(wildcards)*2)
-		for _, d := range exact {
-			conds = append(conds, fmt.Sprintf("h === %q", d))
-		}
-		for _, s := range wildcards {
-			conds = append(conds, fmt.Sprintf("h === %q", s))
-			conds = append(conds, fmt.Sprintf("dnsDomainIs(h, %q)", "."+s))
-		}
-		sb.WriteString(strings.Join(conds, " ||\n    "))
+		sb.WriteString(strings.Join(buildPACConditions(exact, wildcards, globs), " ||\n    "))
 		sb.WriteString(";\n")
 		sb.WriteString(fmt.Sprintf("  if (guarded) return \"PROXY 127.0.0.1:%d\";\n", listenPort))
 	}
@@ -85,6 +111,47 @@ func BuildPACScript(listenPort int, providers []config.AIProvider, fallbackProxy
 		sb.WriteString("  return \"DIRECT\";\n")
 	}
 	sb.WriteString("}\n")
+	return sb.String()
+}
+
+func isPACSimpleSuffix(d string) bool {
+	if !strings.HasPrefix(d, "*.") {
+		return false
+	}
+	rest := strings.TrimPrefix(d, "*.")
+	return rest != "" && !strings.Contains(rest, "*")
+}
+
+func buildPACConditions(exact, wildcards, globs []string) []string {
+	conds := make([]string, 0, len(exact)+len(wildcards)*2+len(globs))
+	for _, d := range exact {
+		conds = append(conds, fmt.Sprintf("h === %q", d))
+	}
+	for _, s := range wildcards {
+		conds = append(conds, fmt.Sprintf("h === %q", s))
+		conds = append(conds, fmt.Sprintf("dnsDomainIs(h, %q)", "."+s))
+	}
+	for _, g := range globs {
+		conds = append(conds, fmt.Sprintf("/%s/.test(h)", domainGlobToJSRegex(g)))
+	}
+	return conds
+}
+
+func domainGlobToJSRegex(pattern string) string {
+	var sb strings.Builder
+	sb.WriteString("^")
+	for _, ch := range pattern {
+		switch ch {
+		case '*':
+			sb.WriteString("[a-z0-9-]+")
+		case '.', '+', '?', '^', '$', '(', ')', '[', ']', '{', '}', '|', '\\', '/':
+			sb.WriteByte('\\')
+			sb.WriteRune(ch)
+		default:
+			sb.WriteRune(ch)
+		}
+	}
+	sb.WriteString("$")
 	return sb.String()
 }
 

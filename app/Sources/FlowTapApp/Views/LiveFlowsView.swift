@@ -826,6 +826,11 @@ struct LiveFlowsView: View {
             Button("忽略此域名（\(flow.targetDomain)）") {
                 store.addIgnoredDomain(flow.targetDomain)
             }
+            if !flow.processName.isEmpty {
+                Button("忽略此进程（\(flow.processName)）") {
+                    store.addIgnoredProcess(flow.processName)
+                }
+            }
         }
         .onHover { inside in
             hoveredID = inside ? flow.id : (hoveredID == flow.id ? nil : hoveredID)

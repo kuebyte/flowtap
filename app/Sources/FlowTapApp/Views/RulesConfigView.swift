@@ -5,17 +5,20 @@ struct RulesConfigView: View {
     let palette: FlowTapPalette
 
     @State private var showAddProviderSheet = false
+    @State private var expandedProviderIDs: Set<String> = []
     @State private var addingDomainForID: String? = nil
     @State private var newDomainInput = ""
     @State private var showAddIgnoredField = false
     @State private var newIgnoredInput = ""
+    @State private var showAddIgnoredProcField = false
+    @State private var newIgnoredProcInput = ""
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
                 // Section 1: AI Providers (Unified Monitoring & Guard Dimension)
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack {
+                    HStack(spacing: 10) {
                         Text("监听服务")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(palette.primaryText)
@@ -23,6 +26,31 @@ struct RulesConfigView: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.mutedText)
                         Spacer()
+                        if let ver = store.liveStatus?.rulesetVersion, !ver.isEmpty {
+                            Text("v\(ver)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(palette.mutedText)
+                        }
+                        Button {
+                            store.updateRulesetNow()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if store.isUpdatingRuleset {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.75)
+                                }
+                                Text(store.isUpdatingRuleset ? "更新中…" : "更新名单")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(palette.secondaryText)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(palette.triggerBg))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(palette.hairline, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isUpdatingRuleset)
                         Button {
                             showAddProviderSheet = true
                         } label: {
@@ -31,6 +59,24 @@ struct RulesConfigView: View {
                                 .foregroundStyle(palette.blue)
                         }
                         .buttonStyle(.plain)
+                    }
+
+                    if let msg = store.rulesetToast {
+                        HStack(spacing: 6) {
+                            Circle().fill(palette.green).frame(width: 6, height: 6)
+                            Text(msg)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.secondaryText)
+                            Spacer()
+                        }
+                    } else if let err = store.rulesetError {
+                        HStack(spacing: 6) {
+                            Circle().fill(palette.red).frame(width: 6, height: 6)
+                            Text(err)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.red)
+                            Spacer()
+                        }
                     }
 
                     VStack(spacing: 0) {
@@ -131,6 +177,9 @@ struct RulesConfigView: View {
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
                 }
 
+                // Section 2.5: Ignored Processes (Suppresses noisy VM / Emulator processes)
+                ignoredProcessesSection
+
                 // Section 3: Appearance & Menu Bar Preferences
                 VStack(alignment: .leading, spacing: 10) {
                     Text("外观与状态栏")
@@ -173,27 +222,154 @@ struct RulesConfigView: View {
         }
     }
 
+    private var ignoredProcessesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("忽略进程")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.primaryText)
+                Text("模拟器、虚拟机等进程不计入监控与直连告警，支持 * 通配")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.mutedText)
+                Spacer()
+                if !store.ignoredProcesses.isEmpty {
+                    Button("全部恢复") {
+                        store.clearAllIgnoredProcesses()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.mutedText)
+                }
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        showAddIgnoredProcField.toggle()
+                    }
+                } label: {
+                    Text(showAddIgnoredProcField ? "完成" : "+ 添加进程")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.blue)
+                }
+                .buttonStyle(.plain)
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                if showAddIgnoredProcField {
+                    HStack(spacing: 8) {
+                        TextField("输入进程名或通配，如 qemu-system-*", text: $newIgnoredProcInput)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(palette.primaryText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(palette.subtleBg))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.hairline, lineWidth: 1))
+                            .onSubmit { commitIgnoredProcess() }
+
+                        Button("忽略") { commitIgnoredProcess() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.blue)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(palette.blue.opacity(0.14)))
+                    }
+                }
+
+                if store.ignoredProcesses.isEmpty {
+                    Text("暂无忽略进程（也可在「实时流量」右键某条记录一键忽略）")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.mutedText)
+                } else {
+                    FlowWrapLayout(horizontalSpacing: 10, verticalSpacing: 8) {
+                        ForEach(store.ignoredProcesses) { rule in
+                            HStack(spacing: 6) {
+                                Text(rule.pattern)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(palette.mutedText)
+                                Button {
+                                    store.removeIgnoredProcess(rule.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(palette.mutedText)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.subtleBg))
+                        }
+                    }
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.cardBg))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
+        }
+    }
+
+    private func commitIgnoredProcess() {
+        let cleaned = newIgnoredProcInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        store.addIgnoredProcess(cleaned)
+        newIgnoredProcInput = ""
+    }
+
     @ViewBuilder
     private func providerRow(_ provider: AIProvider) -> some View {
+        let isExpanded = expandedProviderIDs.contains(provider.id)
         let isAddingDomain = (addingDomainForID == provider.id)
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Text(provider.name)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(provider.enabled ? palette.primaryText : palette.mutedText)
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        if isExpanded {
+                            expandedProviderIDs.remove(provider.id)
+                            if addingDomainForID == provider.id {
+                                addingDomainForID = nil
+                            }
+                        } else {
+                            expandedProviderIDs.insert(provider.id)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.mutedText)
+                            .frame(width: 12)
 
-                Text("\(provider.domains.count) 个域名")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(palette.mutedText)
+                        Text(provider.name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(provider.enabled ? palette.primaryText : palette.mutedText)
 
-                Spacer()
+                        Text("\(provider.domains.count) 个域名")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.mutedText)
+
+                        if !isExpanded, !provider.domains.isEmpty {
+                            let preview = provider.domains.prefix(3).joined(separator: ", ")
+                            Text(provider.domains.count > 3 ? "\(preview) …" : preview)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.mutedText.opacity(0.75))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+
+                        Spacer(minLength: 8)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
 
                 Button {
                     withAnimation(.easeOut(duration: 0.14)) {
                         if isAddingDomain {
                             addingDomainForID = nil
                         } else {
+                            expandedProviderIDs.insert(provider.id)
                             addingDomainForID = provider.id
                             newDomainInput = ""
                         }
@@ -215,6 +391,10 @@ struct RulesConfigView: View {
                 .buttonStyle(.plain)
 
                 Button {
+                    expandedProviderIDs.remove(provider.id)
+                    if addingDomainForID == provider.id {
+                        addingDomainForID = nil
+                    }
                     store.removeProvider(provider.id)
                 } label: {
                     Image(systemName: "xmark")
@@ -226,56 +406,59 @@ struct RulesConfigView: View {
                 .buttonStyle(.plain)
             }
 
-            if isAddingDomain {
-                HStack(spacing: 8) {
-                    TextField("添加域名，如 *.example.com", text: $newDomainInput)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(palette.primaryText)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(RoundedRectangle(cornerRadius: 7).fill(palette.subtleBg))
-                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.hairline, lineWidth: 1))
-                        .onSubmit {
+            if isExpanded {
+                if isAddingDomain {
+                    HStack(spacing: 8) {
+                        TextField("添加域名，如 *.example.com", text: $newDomainInput)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(palette.primaryText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(palette.subtleBg))
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.hairline, lineWidth: 1))
+                            .onSubmit {
+                                store.addDomain(to: provider.id, pattern: newDomainInput)
+                                newDomainInput = ""
+                            }
+
+                        Button("加入") {
                             store.addDomain(to: provider.id, pattern: newDomainInput)
                             newDomainInput = ""
                         }
-
-                    Button("加入") {
-                        store.addDomain(to: provider.id, pattern: newDomainInput)
-                        newDomainInput = ""
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.blue)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(palette.blue.opacity(0.14)))
-                }
-            }
-
-            FlowWrapLayout(horizontalSpacing: 8, verticalSpacing: 7) {
-                ForEach(provider.domains, id: \.self) { dom in
-                    HStack(spacing: 5) {
-                        Text(dom)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(provider.enabled ? palette.secondaryText : palette.mutedText)
-                        Button {
-                            store.removeDomain(from: provider.id, pattern: dom)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 8.5, weight: .semibold))
-                                .foregroundStyle(palette.mutedText)
-                        }
                         .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.blue)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(palette.blue.opacity(0.14)))
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(palette.subtleBg))
+                }
+
+                FlowWrapLayout(horizontalSpacing: 8, verticalSpacing: 7) {
+                    ForEach(provider.domains, id: \.self) { dom in
+                        HStack(spacing: 5) {
+                            Text(dom)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(provider.enabled ? palette.secondaryText : palette.mutedText)
+                            Button {
+                                store.removeDomain(from: provider.id, pattern: dom)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(palette.mutedText)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(palette.subtleBg))
+                    }
                 }
             }
         }
-        .padding(16)
+        .padding(.horizontal, 16)
+        .padding(.vertical, isExpanded ? 15 : 13)
     }
 
     private func commitIgnored() {

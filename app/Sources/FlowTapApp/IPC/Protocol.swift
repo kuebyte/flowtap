@@ -239,11 +239,13 @@ struct DaemonStatusPayload: Codable, Equatable, Sendable {
     let monitoring: Bool
     let geoipReady: Bool
     let captureError: String?
+    let rulesetVersion: String?
+    let rulesetUrl: String?
     let probe: ProbeSnapshot
     let guardStatus: GuardStatus?
 
     enum CodingKeys: String, CodingKey {
-        case monitoring, geoipReady, captureError, probe
+        case monitoring, geoipReady, captureError, rulesetVersion, rulesetUrl, probe
         case guardStatus = "guard"
     }
 }
@@ -254,10 +256,12 @@ struct IPCRequest: Codable, Sendable {
     var enabled: Bool? = nil
     var providers: [AIProvider]? = nil
     var ignoredDomains: [DomainRule]? = nil
+    var ignoredProcesses: [DomainRule]? = nil
     var guardConfig: GuardConfig? = nil
+    var rulesetUrl: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, method, enabled, providers, ignoredDomains
+        case id, method, enabled, providers, ignoredDomains, ignoredProcesses, rulesetUrl
         case guardConfig = "guard"
     }
 }
@@ -266,12 +270,14 @@ struct IPCEvent: Codable, Sendable {
     let type: String
     let id: String?
     let ok: Bool?
+    let message: String?
     let error: String?
     let status: DaemonStatusPayload?
     let flow: FlowRecord?
     let flows: [FlowRecord]?
     let providers: [AIProvider]?
     let ignoredDomains: [DomainRule]?
+    let ignoredProcesses: [DomainRule]?
 }
 
 enum IPCJSONCodec {

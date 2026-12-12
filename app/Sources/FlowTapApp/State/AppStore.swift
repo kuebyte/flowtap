@@ -138,6 +138,12 @@ final class AppStore {
     private var pendingGuardRequestID: String? = nil
     private var didHandleLaunchRestore: Bool = false
 
+    // Standalone Ruleset Updater
+    var isUpdatingRuleset: Bool = false
+    var rulesetToast: String? = nil
+    var rulesetError: String? = nil
+    private var pendingRulesetRequestID: String? = nil
+
     private enum PersistKey {
         static let restoreGuardOnLaunch = "flowtap.guard.restoreOnLaunch"
         static let restoreSystemProxy = "flowtap.guard.restoreSystemProxy"
@@ -167,9 +173,10 @@ final class AppStore {
         didSet { onMenuBarStateDidChange?() }
     }
 
-    // AI Providers (Unified isolation unit for monitoring & proxy guard) + Ignored Domains
+    // AI Providers (Unified isolation unit for monitoring & proxy guard) + Exclusions
     var providers: [AIProvider] = []
     var ignoredDomains: [DomainRule] = []
+    var ignoredProcesses: [DomainRule] = []
     var flows: [FlowRecord] = []
 
     // Undo support for accidental 1-click domain ignore
@@ -274,6 +281,9 @@ final class AppStore {
             if let liveIgnored = ev.ignoredDomains {
                 ignoredDomains = liveIgnored
             }
+            if let liveIgnoredProcs = ev.ignoredProcesses {
+                ignoredProcesses = liveIgnoredProcs
+            }
             flows = ev.flows ?? []
             if selectedFlowID == nil || !flows.contains(where: { $0.id == selectedFlowID }) {
                 selectedFlowID = flows.first?.id
@@ -311,6 +321,21 @@ final class AppStore {
                     guardErrorMessage = ev.error ?? "更新防护配置失败"
                 } else {
                     guardErrorMessage = nil
+                }
+            }
+            if let id = ev.id, id == pendingRulesetRequestID {
+                pendingRulesetRequestID = nil
+                isUpdatingRuleset = false
+                if ev.ok == false {
+                    rulesetError = ev.error ?? "更新规则名单失败"
+                    rulesetToast = nil
+                } else {
+                    rulesetError = nil
+                    rulesetToast = (ev.message?.isEmpty == false) ? ev.message : "规则名单已更新"
+                    Task {
+                        try? await Task.sleep(for: .seconds(4))
+                        if !self.isUpdatingRuleset { self.rulesetToast = nil }
+                    }
                 }
             }
 
@@ -968,8 +993,31 @@ final class AppStore {
             id: UUID().uuidString,
             method: "update_providers",
             providers: providers,
-            ignoredDomains: ignoredDomains
+            ignoredDomains: ignoredDomains,
+            ignoredProcesses: ignoredProcesses
         ))
+    }
+
+    func updateRulesetNow() {
+        guard !isUpdatingRuleset else { return }
+        guard daemonConnected else {
+            rulesetError = "后台引擎未连接"
+            return
+        }
+        rulesetError = nil
+        rulesetToast = nil
+        isUpdatingRuleset = true
+        let reqID = "ruleset-" + UUID().uuidString
+        pendingRulesetRequestID = reqID
+        daemonClient.send(IPCRequest(id: reqID, method: "update_ruleset"))
+        Task {
+            try? await Task.sleep(for: .seconds(15))
+            if self.pendingRulesetRequestID == reqID {
+                self.pendingRulesetRequestID = nil
+                self.isUpdatingRuleset = false
+                self.rulesetError = "拉取超时，请检查网络连接"
+            }
+        }
     }
 
     func toggleProviderEnabled(_ id: String) {
@@ -1114,6 +1162,41 @@ final class AppStore {
         recentIgnoreUndo = nil
         ignoredDomains.removeAll()
         pushProvidersToDaemon()
+    }
+
+    func addIgnoredProcess(_ pattern: String) {
+        let cleaned = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let lower = cleaned.lowercased()
+        if !ignoredProcesses.contains(where: { $0.pattern.lowercased() == lower }) {
+            ignoredProcesses.append(DomainRule(id: UUID().uuidString.lowercased(), pattern: cleaned, enabled: true))
+        }
+        flows.removeAll { Self.processMatchesPattern($0.processName, pattern: cleaned) }
+        if let sel = selectedFlowID, !flows.contains(where: { $0.id == sel }) {
+            selectedFlowID = flows.first?.id
+        }
+        onMenuBarStateDidChange?()
+        pushProvidersToDaemon()
+    }
+
+    func removeIgnoredProcess(_ id: String) {
+        ignoredProcesses.removeAll { $0.id == id }
+        pushProvidersToDaemon()
+    }
+
+    func clearAllIgnoredProcesses() {
+        ignoredProcesses.removeAll()
+        pushProvidersToDaemon()
+    }
+
+    private static func processMatchesPattern(_ procName: String, pattern: String) -> Bool {
+        let n = procName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if p.contains("*") {
+            let escaped = NSRegularExpression.escapedPattern(for: p).replacingOccurrences(of: "\\*", with: ".*")
+            return n.range(of: "^" + escaped + "$", options: .regularExpression) != nil
+        }
+        return n == p
     }
 
     private static func domainMatchesPattern(_ domain: String, pattern: String) -> Bool {

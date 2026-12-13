@@ -99,6 +99,15 @@ func DefaultRulesetCachePath() string {
 	return filepath.Join(configDir(), "ruleset-cache.json")
 }
 
+// RulesetCachePathForConfig resolves ruleset-cache.json alongside cfgPath so root
+// LaunchDaemon instances (with unset HOME and read-only "/" cwd) never write relative paths.
+func RulesetCachePathForConfig(cfgPath string) string {
+	if p := strings.TrimSpace(cfgPath); p != "" {
+		return filepath.Join(filepath.Dir(p), "ruleset-cache.json")
+	}
+	return DefaultRulesetCachePath()
+}
+
 // DefaultIgnoredProcesses returns default noisy VM/emulator processes suppressed from monitoring & leak alerts.
 func DefaultIgnoredProcesses() []DomainRule {
 	return []DomainRule{

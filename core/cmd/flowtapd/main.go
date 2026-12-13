@@ -162,7 +162,7 @@ func (d *daemonApp) UpdateRuleset(ctx context.Context, customURL string) (string
 	ignoredProcs := d.cfg.IgnoredProcesses
 	d.cfgMu.RUnlock()
 
-	rs, err := ruleset.FetchRemote(ctx, targetURL, proxies, config.DefaultRulesetCachePath())
+	rs, err := ruleset.FetchRemote(ctx, targetURL, proxies, config.RulesetCachePathForConfig(d.cfgPath))
 	if err != nil {
 		return "", err
 	}
@@ -284,7 +284,7 @@ func runDaemon(args []string) {
 
 	// Load curated baseline or verified cached ruleset; automatically merge once when
 	// upgrading to a newer bundled/cached ruleset version (preserving all user customizations).
-	activeRS := ruleset.LoadCachedOrBaseline(config.DefaultRulesetCachePath())
+	activeRS := ruleset.LoadCachedOrBaseline(config.RulesetCachePathForConfig(*cfgPath))
 	if cfg.RulesetVersion == "" || cfg.RulesetVersion < activeRS.Version {
 		merged, added, removed := ruleset.MergeIntoProviders(cfg.Providers, activeRS, cfg.IgnoredDomains)
 		cfg.Providers = merged

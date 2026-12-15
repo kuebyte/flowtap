@@ -160,3 +160,34 @@ func TestGuardConfigNormalizationAndRoundTrip(t *testing.T) {
 		t.Fatalf("AllowedCountries = %v, want %v", loaded.Guard.AllowedCountries, wantCC)
 	}
 }
+
+func TestSaveCreatesBackupAndRestoreBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	first := Default()
+	first.Guard.UpstreamAddr = "127.0.0.1:17890"
+	first.Guard.FallbackProxy = ""
+	if err := Save(path, first); err != nil {
+		t.Fatalf("first Save failed: %v", err)
+	}
+	if _, err := os.Stat(BackupPath(path)); !os.IsNotExist(err) {
+		t.Fatalf("first Save should not create .bak yet")
+	}
+
+	second := first
+	second.Guard.UpstreamAddr = "127.0.0.1:7897"
+	second.Guard.FallbackProxy = "127.0.0.1:17890"
+	if err := Save(path, second); err != nil {
+		t.Fatalf("second Save failed: %v", err)
+	}
+	if _, err := os.Stat(BackupPath(path)); err != nil {
+		t.Fatalf("expected backup file after second Save: %v", err)
+	}
+
+	restored, err := RestoreBackup(path)
+	if err != nil {
+		t.Fatalf("RestoreBackup failed: %v", err)
+	}
+	if restored.Guard.UpstreamAddr != "127.0.0.1:17890" || restored.Guard.FallbackProxy != "" {
+		t.Fatalf("unexpected restored guard: %+v", restored.Guard)
+	}
+}

@@ -19,6 +19,7 @@ import (
 	"github.com/kouxh/flowtap/core/internal/audit"
 	"github.com/kouxh/flowtap/core/internal/capture"
 	"github.com/kouxh/flowtap/core/internal/config"
+	"github.com/kouxh/flowtap/core/internal/ctl"
 	"github.com/kouxh/flowtap/core/internal/geoip"
 	"github.com/kouxh/flowtap/core/internal/guard"
 	"github.com/kouxh/flowtap/core/internal/ipc"
@@ -32,8 +33,13 @@ import (
 const version = "0.2.0-phase2"
 
 func main() {
-	// Support invoking via symlink `flowtap-lock <cmd> [args...]` directly!
-	if filepath.Base(os.Args[0]) == "flowtap-lock" {
+	// Support invoking via symlinks directly:
+	//   - `flowtap <status|doctor|setup|...>` (AI & automation control CLI)
+	//   - `flowtap-lock <cmd> [args...]` (kernel sandbox exec)
+	switch filepath.Base(os.Args[0]) {
+	case "flowtap", "flowtap-ctl":
+		os.Exit(ctl.Run(os.Args[1:], version))
+	case "flowtap-lock":
 		runLock(os.Args[1:])
 		return
 	}
@@ -49,6 +55,8 @@ func main() {
 	switch os.Args[1] {
 	case "run":
 		runDaemon(os.Args[2:])
+	case "ctl":
+		os.Exit(ctl.Run(os.Args[2:], version))
 	case "lock":
 		runLock(os.Args[2:])
 	case "probe":
@@ -58,7 +66,7 @@ func main() {
 	case "version", "-v", "--version":
 		fmt.Println("flowtapd", version)
 	default:
-		fmt.Fprintf(os.Stderr, "Usage: flowtapd <run|lock|probe|geoip-update|version> [flags]\n")
+		fmt.Fprintf(os.Stderr, "Usage: flowtapd <run|ctl|lock|probe|geoip-update|version> [flags]\n")
 		os.Exit(2)
 	}
 }
@@ -213,6 +221,42 @@ func (d *daemonApp) UpdateGuard(guardCfg config.GuardConfig) error {
 		return config.Save(d.cfgPath, cfgCopy)
 	}
 	return nil
+}
+
+func (d *daemonApp) Rollback() (string, error) {
+	if strings.TrimSpace(d.cfgPath) == "" {
+		return "", errors.New("当前未启用配置文件持久化，无法回滚")
+	}
+	restored, err := config.RestoreBackup(d.cfgPath)
+	if err != nil {
+		return "", err
+	}
+	config.NormalizeGuardConfig(&restored.Guard)
+	cleanProvs := config.NormalizeProviders(restored.Providers)
+	restored.Providers = cleanProvs
+
+	d.cfgMu.Lock()
+	d.cfg.Providers = restored.Providers
+	d.cfg.IgnoredDomains = restored.IgnoredDomains
+	d.cfg.IgnoredProcesses = restored.IgnoredProcesses
+	d.cfg.Guard = restored.Guard
+	d.cfg.RulesetVersion = restored.RulesetVersion
+	d.cfg.RulesetURL = restored.RulesetURL
+	d.cfgMu.Unlock()
+
+	if d.probeMgr != nil {
+		d.probeMgr.SetIgnoredProxyPort(uint16(restored.Guard.ListenPort))
+	}
+	d.auditEngine.UpdateRules(restored.Providers, restored.IgnoredDomains, restored.IgnoredProcesses)
+	if d.guardGateway != nil {
+		if err := d.guardGateway.ApplyConfig(restored.Guard); err != nil {
+			return "", err
+		}
+		d.guardGateway.NotifyProvidersUpdated()
+	}
+
+	log.Printf("config rolled back from %s", config.BackupPath(d.cfgPath))
+	return "已回滚到上一次配置备份", nil
 }
 
 func (d *daemonApp) ProbeGuard(ctx context.Context) ipc.StatusPayload {

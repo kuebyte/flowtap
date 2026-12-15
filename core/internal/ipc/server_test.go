@@ -40,6 +40,7 @@ func (f *fakeHandler) UpdateRuleset(ctx context.Context, customURL string) (stri
 	return "已是最新规则名单", nil
 }
 func (f *fakeHandler) UpdateGuard(g config.GuardConfig) error { return nil }
+func (f *fakeHandler) Rollback() (string, error)              { return "已回滚", nil }
 func (f *fakeHandler) ProbeGuard(ctx context.Context) StatusPayload {
 	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}
 }

@@ -75,6 +75,24 @@ var hardBlockedDomains = map[string]struct{}{
 	"auth0.com":                               {},
 }
 
+// IsBlockedDomain reports whether pattern is blocked by FlowTap's built-in domain safety guardrail
+// (e.g. overly broad *.googleapis.com / *.google.com or noisy non-AI SaaS/telemetry endpoints).
+func IsBlockedDomain(pattern string) bool {
+	np := normalizePattern(pattern)
+	if np == "" {
+		return false
+	}
+	if _, ok := hardBlockedDomains[np]; ok {
+		return true
+	}
+	for _, b := range Baseline().GuardrailBlockedDomains {
+		if normalizePattern(b) == np {
+			return true
+		}
+	}
+	return false
+}
+
 // Baseline returns the compiled-in offline AI domain ruleset.
 func Baseline() Ruleset {
 	var rs Ruleset

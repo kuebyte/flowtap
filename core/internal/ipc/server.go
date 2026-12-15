@@ -58,6 +58,7 @@ type Handler interface {
 	UpdateProviders(providers []config.AIProvider, ignoredDomains []config.DomainRule, ignoredProcesses []config.DomainRule) error
 	UpdateRuleset(ctx context.Context, customURL string) (string, error)
 	UpdateGuard(guardCfg config.GuardConfig) error
+	Rollback() (string, error)
 	ProbeGuard(ctx context.Context) StatusPayload
 	ClearFlows()
 	RequestRestart()
@@ -291,6 +292,15 @@ func (s *Server) dispatchRequest(ctx context.Context, sub *clientSub, req Client
 		s.sendAck(sub, req.ID, true, "")
 		st, _, _, _, _ := s.handler.Snapshot()
 		s.BroadcastStatus(st)
+
+	case "rollback":
+		msg, err := s.handler.Rollback()
+		if err != nil {
+			s.sendAck(sub, req.ID, false, err.Error())
+			return
+		}
+		s.sendAckWithMessage(sub, req.ID, true, msg, "")
+		s.BroadcastSnapshot()
 
 	case "probe_guard":
 		s.sendAck(sub, req.ID, true, "")

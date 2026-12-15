@@ -220,7 +220,18 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
+// BackupPath returns the sibling automatic backup path for a config file.
+func BackupPath(path string) string {
+	if strings.TrimSpace(path) == "" {
+		path = DefaultConfigPath()
+	} else {
+		path = expandHome(path)
+	}
+	return path + ".bak"
+}
+
 // Save writes cfg atomically (temp file + rename) to path, creating parent directories.
+// If path already exists with different content, the previous file is preserved at path + ".bak".
 func Save(path string, cfg Config) error {
 	if strings.TrimSpace(path) == "" {
 		path = DefaultConfigPath()
@@ -244,6 +255,41 @@ func Save(path string, cfg Config) error {
 		return fmt.Errorf("close yaml encoder: %w", err)
 	}
 
+	// Preserve previous file as .bak whenever content changes so rollback always has a clean point.
+	if prevBytes, readErr := os.ReadFile(path); readErr == nil && len(prevBytes) > 0 && !bytes.Equal(prevBytes, buf.Bytes()) {
+		_ = writeFileAtomic(BackupPath(path), prevBytes, 0o644)
+	}
+
+	return writeFileAtomic(path, buf.Bytes(), 0o644)
+}
+
+// RestoreBackup loads path + ".bak", validates it, swaps it into place atomically,
+// and saves the displaced current file to path + ".bak" so rollback is reversible.
+func RestoreBackup(path string) (Config, error) {
+	if strings.TrimSpace(path) == "" {
+		path = DefaultConfigPath()
+	} else {
+		path = expandHome(path)
+	}
+	bakPath := BackupPath(path)
+	if _, err := os.Stat(bakPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Config{}, errors.New("未找到可回滚的配置备份（config.yaml.bak）")
+		}
+		return Config{}, fmt.Errorf("read backup metadata: %w", err)
+	}
+	restored, err := Load(bakPath)
+	if err != nil {
+		return Config{}, fmt.Errorf("load backup config: %w", err)
+	}
+	if err := Save(path, restored); err != nil {
+		return Config{}, fmt.Errorf("restore backup config: %w", err)
+	}
+	return restored, nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".config-*.yaml.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp config file: %w", err)
@@ -256,7 +302,7 @@ func Save(path string, cfg Config) error {
 		}
 	}()
 
-	if _, err := tmp.Write(buf.Bytes()); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("write temp config file: %w", err)
 	}
@@ -264,7 +310,7 @@ func Save(path string, cfg Config) error {
 		_ = tmp.Close()
 		return fmt.Errorf("sync temp config file: %w", err)
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("chmod temp config file: %w", err)
 	}

@@ -72,12 +72,24 @@ enum GuardLauncher {
         return soErr == 0
     }
 
-    // MARK: - Global Shell Proxy Env (~/.zshrc) + Optional flowtap-lock Symlink
+    // MARK: - Global Shell Proxy Env (~/.zshrc) + CLI Symlinks (flowtap / flowtap-lock) + AI Skill
 
     static var cliInstallURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".local/bin/flowtap-lock")
     }
+
+    static var controlCLIInstallURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/bin/flowtap")
+    }
+
+    static var aiSkillInstallURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".agents/skills/flowtap/SKILL.md")
+    }
+
+    static let aiQuickPrompt = "请先运行 flowtap doctor --json 检查我当前的 FlowTap 配置与网络环境，再用 --dry-run 预览最推荐的改动，确认后帮我应用并验证出口。"
 
     static var zshrcURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -93,8 +105,17 @@ enum GuardLauncher {
         return nil
     }
 
-    static var isCLIInstalled: Bool {
-        let linkPath = cliInstallURL.path
+    static func bundledSkillContent() -> String? {
+        guard let url = Bundle.main.url(forResource: "flowtap-skill", withExtension: "md"),
+              let text = try? String(contentsOf: url, encoding: .utf8),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return text
+    }
+
+    private static func isSymlinkReady(at url: URL) -> Bool {
+        let linkPath = url.path
         guard FileManager.default.isExecutableFile(atPath: linkPath) else { return false }
         guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: linkPath) else {
             return true
@@ -105,21 +126,66 @@ enum GuardLauncher {
         return FileManager.default.isExecutableFile(atPath: target)
     }
 
+    static var isCLIInstalled: Bool {
+        isSymlinkReady(at: cliInstallURL)
+    }
+
+    static var isControlCLIInstalled: Bool {
+        isSymlinkReady(at: controlCLIInstallURL)
+    }
+
+    static var isAISkillInstalled: Bool {
+        FileManager.default.fileExists(atPath: aiSkillInstallURL.path)
+    }
+
+    static var isAIInterfaceInstalled: Bool {
+        isControlCLIInstalled && isAISkillInstalled
+    }
+
+    private static func installSymlink(at linkURL: URL, to daemon: String) throws {
+        let fm = FileManager.default
+        let binDir = linkURL.deletingLastPathComponent()
+        try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: linkURL.path) || (try? fm.attributesOfItem(atPath: linkURL.path)) != nil {
+            try fm.removeItem(at: linkURL)
+        }
+        try fm.createSymbolicLink(atPath: linkURL.path, withDestinationPath: daemon)
+    }
+
     static func ensureCLIInstalled() -> Result<String, Error> {
         guard let daemon = bundledDaemonPath() else {
             return .failure(NSError(domain: "FlowTap", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "未找到内置 flowtapd，请从 FlowTap.app 运行"
             ]))
         }
-        let fm = FileManager.default
-        let binDir = cliInstallURL.deletingLastPathComponent()
         do {
-            try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
-            if fm.fileExists(atPath: cliInstallURL.path) || (try? fm.attributesOfItem(atPath: cliInstallURL.path)) != nil {
-                try fm.removeItem(at: cliInstallURL)
-            }
-            try fm.createSymbolicLink(atPath: cliInstallURL.path, withDestinationPath: daemon)
+            try installSymlink(at: cliInstallURL, to: daemon)
+            try installSymlink(at: controlCLIInstallURL, to: daemon)
             return .success(cliInstallURL.path)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func installAIControlInterface() -> Result<String, Error> {
+        guard let daemon = bundledDaemonPath() else {
+            return .failure(NSError(domain: "FlowTap", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "未找到内置 flowtapd，请从 FlowTap.app 运行"
+            ]))
+        }
+        guard let skillText = bundledSkillContent() else {
+            return .failure(NSError(domain: "FlowTap", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "未找到内置 flowtap-skill.md 模板，请重新编译应用"
+            ]))
+        }
+        do {
+            try installSymlink(at: controlCLIInstallURL, to: daemon)
+            try installSymlink(at: cliInstallURL, to: daemon)
+            let fm = FileManager.default
+            let skillDir = aiSkillInstallURL.deletingLastPathComponent()
+            try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
+            try skillText.write(to: aiSkillInstallURL, atomically: true, encoding: .utf8)
+            return .success("已安装 ~/.local/bin/flowtap 与 Agent Skill（~/.agents/skills/flowtap/SKILL.md）")
         } catch {
             return .failure(error)
         }

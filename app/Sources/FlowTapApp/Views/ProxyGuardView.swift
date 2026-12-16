@@ -15,6 +15,7 @@ struct ProxyGuardView: View {
     @State private var detectedProxies: [GuardLauncher.DetectedLocalProxy] = []
     @State private var shellEnvEnabled = GuardLauncher.isShellEnvEnabled
     @State private var cliInstalled = GuardLauncher.isCLIInstalled
+    @State private var aiInterfaceInstalled = GuardLauncher.isAIInterfaceInstalled
 
     @State private var editingProviderID: String? = nil
     @State private var providerUpstreamInput: String = ""
@@ -22,6 +23,7 @@ struct ProxyGuardView: View {
     @State private var showAdvanced = false
     @State private var copiedClashSnippet = false
     @State private var copiedSourceCmd = false
+    @State private var copiedAIPrompt = false
     @State private var noticeText: String? = nil
     @State private var noticeShowSourceCopy = false
     @State private var noticeIsError = false
@@ -98,13 +100,16 @@ struct ProxyGuardView: View {
             syncFromStatus(force: true)
             shellEnvEnabled = GuardLauncher.isShellEnvEnabled
             cliInstalled = GuardLauncher.isCLIInstalled
+            aiInterfaceInstalled = GuardLauncher.isAIInterfaceInstalled
             Task {
                 detectedProxies = await GuardLauncher.detectLocalProxies()
             }
         }
-        .onChange(of: store.guardStatus) { _, _ in
-            syncFromStatus(force: false)
+        .onChange(of: store.guardStatus) { oldVal, newVal in
+            syncFromStatus(force: false, previous: oldVal)
             shellEnvEnabled = GuardLauncher.isShellEnvEnabled
+            cliInstalled = GuardLauncher.isCLIInstalled
+            aiInterfaceInstalled = GuardLauncher.isAIInterfaceInstalled
         }
     }
 
@@ -659,7 +664,7 @@ struct ProxyGuardView: View {
                     Text("高级设置")
                         .font(.system(size: 12, weight: .medium))
                     if !showAdvanced {
-                        Text("分流统计 · 本地端口 · 严格模式 · 内核沙盒")
+                        Text("分流统计 · 本地端口 · AI 配置接口 · 内核沙盒")
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.mutedText.opacity(0.8))
                     }
@@ -734,6 +739,10 @@ struct ProxyGuardView: View {
                         )
                     }
                     .padding(14)
+
+                    Rectangle().fill(palette.hairline).frame(height: 1)
+
+                    aiInterfaceRow
 
                     Rectangle().fill(palette.hairline).frame(height: 1)
 
@@ -985,12 +994,12 @@ struct ProxyGuardView: View {
                     .opacity(emptyInput ? 0.5 : 1)
                 }
 
-                if !detectedProxies.isEmpty {
+                if !fallbackCandidateProxies.isEmpty {
                     HStack(spacing: 6) {
                         Text("快捷填入:")
                             .font(.system(size: 11))
                             .foregroundStyle(palette.mutedText)
-                        ForEach(detectedProxies) { item in
+                        ForEach(fallbackCandidateProxies) { item in
                             let isCurrent = activeFallbackProxy == item.address
                             Button {
                                 fallbackProxyInput = item.address
@@ -1020,6 +1029,10 @@ struct ProxyGuardView: View {
                         }
                         Spacer(minLength: 0)
                     }
+                } else {
+                    Text("请填入常规分流代理端口（如 127.0.0.1:7897），避免复用上方 AI 专属端口。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.mutedText)
                 }
 
                 Text("适用于需要本地分流代理继续处理日常外网的场景；本机与局域网始终直连。")
@@ -1046,11 +1059,79 @@ struct ProxyGuardView: View {
         .buttonStyle(.plain)
     }
 
+    private var aiInterfaceRow: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text("AI 配置接口（flowtap CLI + Skill）")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.primaryText)
+                Text("安装 ~/.local/bin/flowtap 与 Agent Skill，支持让 AI 体检、预览并按推荐方案调整配置")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.mutedText)
+            }
+            Spacer()
+            HStack(spacing: 8) {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(GuardLauncher.aiQuickPrompt, forType: .string)
+                    copiedAIPrompt = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copiedAIPrompt = false
+                    }
+                } label: {
+                    Text(copiedAIPrompt ? "已复制" : "复制提示词")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.secondaryText)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.triggerBg))
+                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(palette.hairline, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    switch GuardLauncher.installAIControlInterface() {
+                    case .success(let msg):
+                        cliInstalled = GuardLauncher.isCLIInstalled
+                        aiInterfaceInstalled = GuardLauncher.isAIInterfaceInstalled
+                        noticeIsError = false
+                        noticeShowSourceCopy = false
+                        noticeText = msg
+                    case .failure(let err):
+                        noticeIsError = true
+                        noticeShowSourceCopy = false
+                        noticeText = err.localizedDescription
+                    }
+                } label: {
+                    Text(aiInterfaceInstalled ? "已安装" : "一键安装")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(aiInterfaceInstalled ? palette.green : palette.blue)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill((aiInterfaceInstalled ? palette.green : palette.blue).opacity(0.13)))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+    }
+
+    private var fallbackCandidateProxies: [GuardLauncher.DetectedLocalProxy] {
+        let currentUp = upstreamInput.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return detectedProxies.filter { item in
+            let lower = item.address.lowercased()
+            if lower.hasSuffix(":17890") { return false }
+            if !currentUp.isEmpty && lower == currentUp { return false }
+            return true
+        }
+    }
+
     private func preferredDailyProxy() -> String? {
-        if let clash = detectedProxies.first(where: { $0.address.hasSuffix(":7897") || $0.address.hasSuffix(":7890") }) {
+        if let clash = fallbackCandidateProxies.first(where: { $0.address.hasSuffix(":7897") || $0.address.hasSuffix(":7890") }) {
             return clash.address
         }
-        return detectedProxies.first?.address
+        return fallbackCandidateProxies.first?.address
     }
 
     private func switchNonAIMode(useProxy: Bool) {
@@ -1125,7 +1206,7 @@ struct ProxyGuardView: View {
         return nil
     }
 
-    private func syncFromStatus(force: Bool) {
+    private func syncFromStatus(force: Bool, previous: GuardStatus? = nil) {
         guard let g = guardStatus else { return }
         if force || !hasSyncedFromDaemon {
             upstreamInput = g.upstreamAddr
@@ -1135,6 +1216,23 @@ struct ProxyGuardView: View {
             listenPortInput = "\(g.parsedPort)"
             onlyAllowedHosts = g.onlyAllowedHosts
             hasSyncedFromDaemon = true
+            return
+        }
+        guard let prev = previous else { return }
+        if prev.upstreamAddr != g.upstreamAddr {
+            upstreamInput = g.upstreamAddr
+        }
+        let prevFB = (prev.fallbackProxy ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let newFB = (g.fallbackProxy ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if prevFB != newFB {
+            fallbackProxyInput = newFB
+            useFallbackProxy = !newFB.isEmpty
+        }
+        if prev.parsedPort != g.parsedPort {
+            listenPortInput = "\(g.parsedPort)"
+        }
+        if prev.onlyAllowedHosts != g.onlyAllowedHosts {
+            onlyAllowedHosts = g.onlyAllowedHosts
         }
     }
 }

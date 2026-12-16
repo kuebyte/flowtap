@@ -62,6 +62,10 @@ if [[ -f "$ROOT_DIR/data/dbip-country-lite.mmdb" ]]; then
   cp "$ROOT_DIR/data/dbip-country-lite.mmdb" "$APP_BUNDLE/Contents/Resources/geoip.mmdb"
 fi
 
+if [[ -f "$ROOT_DIR/skills/flowtap/SKILL.md" ]]; then
+  cp "$ROOT_DIR/skills/flowtap/SKILL.md" "$APP_BUNDLE/Contents/Resources/flowtap-skill.md"
+fi
+
 codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
 
 # Clean any accidental duplicate .app inside the repo

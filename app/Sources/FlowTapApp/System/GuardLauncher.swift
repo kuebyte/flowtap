@@ -11,25 +11,71 @@ enum GuardLauncher {
         var id: String { address }
         let address: String
         let label: String
+        let note: String
+        let recommended: Bool
+    }
+
+    struct DoctorFinding: Identifiable, Codable, Hashable, Sendable {
+        var id: String { code }
+        let severity: String
+        let code: String
+        let summary: String
+        let detail: String?
+    }
+
+    struct DoctorRecommendation: Codable, Hashable, Sendable {
+        let preset: String
+        let upstream: String
+        let fallback: String
+        let countries: [String]
+        let failClosed: Bool
+        let systemProxy: Bool
+        let shellEnv: Bool
+        let reason: String
+        let suggestedCommand: String
+    }
+
+    struct DoctorResult: Codable, Hashable, Sendable {
+        let ok: Bool
+        let healthy: Bool
+        let findings: [DoctorFinding]
+        let recommendation: DoctorRecommendation
+    }
+
+    struct SetupResult: Codable, Hashable, Sendable {
+        let ok: Bool
+        let preset: String?
+        let shellChanged: Bool?
+        let error: String?
     }
 
     // MARK: - Local Proxy Port Auto-Detection (Used ONLY in Proxy Guard setup)
 
     static func detectLocalProxies() async -> [DetectedLocalProxy] {
-        let candidates: [(port: UInt16, addr: String, label: String)] = [
-            (17890, "127.0.0.1:17890", "Clash 专属"),
-            (7897,  "127.0.0.1:7897",  "Clash Verge"),
-            (7890,  "127.0.0.1:7890",  "Clash"),
-            (6152,  "127.0.0.1:6152",  "Surge"),
-            (1087,  "127.0.0.1:1087",  "本地 HTTP"),
-            (1080,  "socks5://127.0.0.1:1080", "SOCKS5")
+        let candidates: [(port: UInt16, addr: String, label: String, note: String, recommended: Bool)] = [
+            (17890, "127.0.0.1:17890", "独立专线",    "锁死单节点，不随模式变化", true),
+            (7897,  "127.0.0.1:7897",  "默认分流口",  "随 Clash 规则与节点切换", false),
+            (7890,  "127.0.0.1:7890",  "默认分流口",  "随 Clash 规则与节点切换", false),
+            (6152,  "127.0.0.1:6152",  "Surge 分流口", "本机 Surge 代理端口", false),
+            (1087,  "127.0.0.1:1087",  "本地 HTTP",   "本机 HTTP 代理端口", false),
+            (1080,  "socks5://127.0.0.1:1080", "SOCKS5", "本机 SOCKS5 代理端口", false)
         ]
 
         return await withTaskGroup(of: (Int, DetectedLocalProxy?).self) { group in
             for (idx, item) in candidates.enumerated() {
                 group.addTask {
                     let open = isLoopbackPortOpen(port: item.port, timeoutMs: 120)
-                    return (idx, open ? DetectedLocalProxy(address: item.addr, label: item.label) : nil)
+                    return (
+                        idx,
+                        open
+                            ? DetectedLocalProxy(
+                                address: item.addr,
+                                label: item.label,
+                                note: item.note,
+                                recommended: item.recommended
+                            )
+                            : nil
+                    )
                 }
             }
             var found: [(Int, DetectedLocalProxy)] = []
@@ -38,6 +84,62 @@ enum GuardLauncher {
             }
             return found.sorted { $0.0 < $1.0 }.map(\.1)
         }
+    }
+
+    // MARK: - Embedded Control CLI Bridge (Single Source of Truth for doctor / setup)
+
+    static func runDoctor() async -> DoctorResult? {
+        guard let daemon = bundledDaemonPath() else { return nil }
+        return await runCTLCommand(executable: daemon, args: ["ctl", "doctor", "--json"]).flatMap { data in
+            try? JSONDecoder().decode(DoctorResult.self, from: data)
+        }
+    }
+
+    static func runRecommendedSetup() async -> Result<SetupResult, Error> {
+        guard let daemon = bundledDaemonPath() else {
+            return .failure(NSError(domain: "FlowTap", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "未找到内置 flowtapd，请从 FlowTap.app 运行"
+            ]))
+        }
+        guard let data = await runCTLCommand(
+            executable: daemon,
+            args: ["ctl", "setup", "--preset", "auto", "--update-ruleset=false", "--json"]
+        ) else {
+            return .failure(NSError(domain: "FlowTap", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "执行推荐配置失败，请确认守护进程正常运行"
+            ]))
+        }
+        guard let decoded = try? JSONDecoder().decode(SetupResult.self, from: data) else {
+            return .failure(NSError(domain: "FlowTap", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "无法解析推荐配置返回结果"
+            ]))
+        }
+        if !decoded.ok {
+            return .failure(NSError(domain: "FlowTap", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: decoded.error ?? "推荐配置未能生效"
+            ]))
+        }
+        return .success(decoded)
+    }
+
+    private static func runCTLCommand(executable: String, args: [String]) async -> Data? {
+        await Task.detached(priority: .userInitiated) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: executable)
+            proc.arguments = args
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+            do {
+                try proc.run()
+            } catch {
+                return nil
+            }
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            return data.isEmpty ? nil : data
+        }.value
     }
 
     private static func isLoopbackPortOpen(port: UInt16, timeoutMs: Int32) -> Bool {

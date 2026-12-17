@@ -44,10 +44,10 @@ type HostEnv struct {
 }
 
 var proxyCandidates = []DetectedProxy{
-	{Address: "127.0.0.1:17890", Port: 17890, Label: "Clash 专属", Dedicated: true},
-	{Address: "127.0.0.1:7897", Port: 7897, Label: "Clash Verge", Dedicated: false},
-	{Address: "127.0.0.1:7890", Port: 7890, Label: "Clash", Dedicated: false},
-	{Address: "127.0.0.1:6152", Port: 6152, Label: "Surge", Dedicated: false},
+	{Address: "127.0.0.1:17890", Port: 17890, Label: "独立专线", Dedicated: true},
+	{Address: "127.0.0.1:7897", Port: 7897, Label: "默认分流口", Dedicated: false},
+	{Address: "127.0.0.1:7890", Port: 7890, Label: "默认分流口", Dedicated: false},
+	{Address: "127.0.0.1:6152", Port: 6152, Label: "Surge 分流口", Dedicated: false},
 	{Address: "127.0.0.1:1087", Port: 1087, Label: "本地 HTTP", Dedicated: false},
 	{Address: "socks5://127.0.0.1:1080", Port: 1080, Label: "SOCKS5", Dedicated: false},
 }

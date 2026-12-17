@@ -176,8 +176,8 @@ func Analyze(snap ipc.EventMessage, env HostEnv) DoctorReport {
 	}
 	if dedicated == nil && general != nil {
 		addFinding("info", "no_dedicated_listener",
-			"未检测到 Clash 专属监听口 127.0.0.1:17890",
-			"当前可使用通用端口 "+general.Address+"；如需与日常规则完全隔离，建议在 Clash 配置 listeners 中增加 17890 专属监听口。")
+			"未检测到独立专线端口 127.0.0.1:17890",
+			"当前可使用默认分流口 "+general.Address+"；如需与日常规则完全隔离，建议在 Clash 配置 listeners 中增加 17890 独立专线端口。")
 	}
 
 	// 4. VPN vs fallbackProxy consistency

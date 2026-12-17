@@ -21,6 +21,10 @@ struct ProxyGuardView: View {
     @State private var providerUpstreamInput: String = ""
 
     @State private var showAdvanced = false
+    @State private var isEditingProxy = false
+    @State private var doctorResult: GuardLauncher.DoctorResult? = nil
+    @State private var isApplyingRecommendation = false
+    @State private var lastDoctorFingerprint: String = ""
     @State private var copiedClashSnippet = false
     @State private var copiedSourceCmd = false
     @State private var copiedAIPrompt = false
@@ -87,6 +91,9 @@ struct ProxyGuardView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
+                    if actionableDoctorFinding != nil {
+                        doctorSuggestionBanner
+                    }
                     proxyCard
                     providersGuardCard
                     accessModeCard
@@ -103,6 +110,7 @@ struct ProxyGuardView: View {
             aiInterfaceInstalled = GuardLauncher.isAIInterfaceInstalled
             Task {
                 detectedProxies = await GuardLauncher.detectLocalProxies()
+                await refreshDoctor(force: true)
             }
         }
         .onChange(of: store.guardStatus) { oldVal, newVal in
@@ -110,6 +118,10 @@ struct ProxyGuardView: View {
             shellEnvEnabled = GuardLauncher.isShellEnvEnabled
             cliInstalled = GuardLauncher.isCLIInstalled
             aiInterfaceInstalled = GuardLauncher.isAIInterfaceInstalled
+            let fp = doctorFingerprint(for: newVal)
+            if fp != lastDoctorFingerprint {
+                Task { await refreshDoctor(force: false) }
+            }
         }
     }
 
@@ -144,85 +156,111 @@ struct ProxyGuardView: View {
             .background(Capsule().fill(info.color.opacity(0.14)))
     }
 
-    // MARK: - Block 1: 默认干净代理
+    // MARK: - Recommendation Auto-Fix Banner (Driven by `flowtap doctor`)
+
+    private static let actionableFindingCodes: Set<String> = [
+        "guard_disabled",
+        "missing_upstream",
+        "upstream_unhealthy",
+        "fallback_uses_dedicated_port",
+        "fallback_equals_upstream",
+        "prefer_dedicated_upstream",
+        "vpn_with_fallback_proxy",
+        "country_lock_disabled",
+        "fail_closed_disabled",
+        "system_proxy_off",
+        "shell_env_off",
+        "shell_env_legacy",
+        "shell_env_port_mismatch"
+    ]
+
+    private var actionableDoctorFinding: GuardLauncher.DoctorFinding? {
+        guard let findings = doctorResult?.findings else { return nil }
+        let relevant = findings.filter {
+            ($0.severity == "error" || $0.severity == "warning")
+                && Self.actionableFindingCodes.contains($0.code)
+        }
+        return relevant.first(where: { $0.severity == "error" }) ?? relevant.first
+    }
+
+    private var showProxyEditor: Bool {
+        if isEditingProxy { return true }
+        guard let g = guardStatus else { return true }
+        if !g.enabled || g.upstreamAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if g.state == "tripped" {
+            return true
+        }
+        return false
+    }
+
+    @ViewBuilder
+    private var doctorSuggestionBanner: some View {
+        if let finding = actionableDoctorFinding, let rec = doctorResult?.recommendation {
+            let isError = (finding.severity == "error")
+            let tint = isError ? palette.red : palette.amber
+            let canAutoFix = !rec.upstream.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+            HStack(alignment: .center, spacing: 12) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 7, height: 7)
+
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text(finding.summary)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.primaryText)
+                    Text(rec.reason)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.secondaryText)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 8)
+
+                if canAutoFix {
+                    Button {
+                        applyRecommendedSetup()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isApplyingRecommendation {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                            }
+                            Text(isApplyingRecommendation ? "配置中…" : "一键按推荐配置")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.blue))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isApplyingRecommendation)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(tint.opacity(0.10)))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(tint.opacity(0.28), lineWidth: 1))
+        }
+    }
+
+    // MARK: - Block 1: AI 出口（默认收起成简洁结果卡，点「更改」展开编辑）
 
     private var proxyCard: some View {
         let g = guardStatus
-        let exit = g?.upstreamExit
-        let hasIP = !(exit?.ip.isEmpty ?? true)
         let isTripped = g?.enabled == true && g?.state == "tripped"
 
         return VStack(alignment: .leading, spacing: 10) {
-            Text("默认干净代理")
+            Text("AI 出口")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(palette.primaryText)
 
             VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 13) {
-                    if hasIP, let cc = exit?.countryCode, !cc.isEmpty {
-                        Flag43View(countryCode: cc, height: 28)
-                    } else {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(palette.subtleBg)
-                                .frame(width: 39, height: 28)
-                            Image(systemName: isTripped ? "exclamationmark.shield.fill" : "lock.shield")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(isTripped ? palette.red : palette.mutedText)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 2.5) {
-                        if hasIP, let exit {
-                            HStack(spacing: 8) {
-                                Text(exit.ip)
-                                    .font(.system(size: 18, weight: .semibold, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(palette.primaryText)
-                                Text(CountryCatalog.chineseName(for: exit.countryCode))
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(isTripped ? palette.red : palette.secondaryText)
-                            }
-                            let meta = [exit.city, exit.asn].filter { !$0.isEmpty }.joined(separator: " · ")
-                            if !meta.isEmpty {
-                                Text(meta)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(palette.mutedText)
-                            }
-                        } else {
-                            Text(g?.enabled == true ? (g?.state == "probing" ? "正在验证代理出口…" : "等待连接代理") : "指定一个干净代理端口即可开启服务防护")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(palette.primaryText)
-                            Text("断线或出口漂移时自动断网防漏，绝不回落直连")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(palette.mutedText)
-                        }
-                    }
-
-                    Spacer()
-
-                    if let ms = exit?.latencyMs, ms > 0 {
-                        Text("\(ms) ms")
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.green)
-                    }
-
-                    if g?.enabled == true && !(g?.upstreamAddr.isEmpty ?? true) {
-                        Button {
-                            store.probeGuardNow()
-                        } label: {
-                            Text(store.guardToast ?? "重新校验")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(palette.secondaryText)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.subtleBg))
-                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(palette.hairline, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
+                proxyStatusHeader
 
                 if let alert = activeAlertMessage(for: g) {
                     HStack(spacing: 8) {
@@ -248,85 +286,12 @@ struct ProxyGuardView: View {
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.red.opacity(0.10)))
                 }
 
-                HStack(spacing: 8) {
-                    TextField("输入代理地址，例如 127.0.0.1:7897 或 socks5://127.0.0.1:1080", text: $upstreamInput)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(palette.primaryText)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.subtleBg))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.hairline, lineWidth: 1))
-                        .onSubmit { saveUpstreamAndEnable() }
-
-                    Button {
-                        saveUpstreamAndEnable()
-                    } label: {
-                        Text(g?.enabled == true ? "应用" : "开启防护")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(palette.blue)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 8)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.blue.opacity(0.14)))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(upstreamInput.trimmingCharacters(in: .whitespaces).isEmpty)
-                    .opacity(upstreamInput.trimmingCharacters(in: .whitespaces).isEmpty ? 0.45 : 1)
+                if showProxyEditor {
+                    Rectangle().fill(palette.hairline).frame(height: 1)
+                    proxyEditorDrawer
                 }
-
-                if !detectedProxies.isEmpty {
-                    HStack(spacing: 8) {
-                        Text("检测到本机代理：")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(palette.mutedText)
-
-                        ForEach(detectedProxies) { item in
-                            let selected = upstreamInput.trimmingCharacters(in: .whitespaces) == item.address && g?.enabled == true
-                            Button {
-                                upstreamInput = item.address
-                                applyGuard(enabled: true, countries: g?.allowedCountries ?? [], sysProxy: g?.systemProxy ?? false)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(selected ? palette.green : palette.blue.opacity(0.75))
-                                        .frame(width: 5, height: 5)
-                                    Text("\(item.address) · \(item.label)")
-                                        .font(.system(size: 11.5, design: .monospaced))
-                                        .foregroundStyle(selected ? palette.primaryText : palette.secondaryText)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(selected ? palette.selectedRowBg : palette.subtleBg)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                Rectangle().fill(palette.hairline).frame(height: 1)
-
-                Button {
-                    toggleCurrentCountryLock()
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: isCountryLocked ? "checkmark.square.fill" : "square")
-                            .font(.system(size: 14))
-                            .foregroundStyle(isCountryLocked ? palette.green : palette.mutedText)
-                        Text(countryLockLabel)
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.secondaryText)
-                        Spacer()
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(upstreamCountryCode.isEmpty && !isCountryLocked)
-                .opacity((upstreamCountryCode.isEmpty && !isCountryLocked) ? 0.5 : 1)
             }
-            .padding(18)
+            .padding(16)
             .background(
                 ZStack(alignment: .topLeading) {
                     RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.heroBg)
@@ -345,6 +310,231 @@ struct ProxyGuardView: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(isTripped ? palette.red.opacity(0.35) : palette.heroBorder, lineWidth: 1)
             )
+        }
+    }
+
+    private var proxyStatusHeader: some View {
+        let g = guardStatus
+        let exit = g?.upstreamExit
+        let hasIP = !(exit?.ip.isEmpty ?? true)
+        let isTripped = g?.enabled == true && g?.state == "tripped"
+        let hasUpstream = !(g?.upstreamAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let canCollapse = (g?.enabled == true) && hasUpstream && !isTripped
+
+        return HStack(spacing: 13) {
+            if hasIP, let cc = exit?.countryCode, !cc.isEmpty {
+                Flag43View(countryCode: cc, height: 28)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(palette.subtleBg)
+                        .frame(width: 39, height: 28)
+                    Image(systemName: isTripped ? "exclamationmark.shield.fill" : "lock.shield")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(isTripped ? palette.red : palette.mutedText)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                if hasIP, let exit {
+                    HStack(spacing: 8) {
+                        Text(exit.ip)
+                            .font(.system(size: 17.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.primaryText)
+                        Text(CountryCatalog.chineseName(for: exit.countryCode))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(isTripped ? palette.red : palette.secondaryText)
+                        if isCountryLocked && !isTripped {
+                            Text("已锁定")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(palette.green)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(palette.green.opacity(0.14)))
+                        }
+                    }
+
+                    let parts: [String] = [
+                        exit.city,
+                        exit.asn,
+                        hasUpstream ? "经 \(g?.upstreamAddr ?? "")" : "",
+                        exit.latencyMs > 0 ? "\(exit.latencyMs) ms" : ""
+                    ].filter { !$0.isEmpty }
+                    if !parts.isEmpty {
+                        Text(parts.joined(separator: " · "))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.mutedText)
+                            .lineLimit(1)
+                    }
+                } else {
+                    Text(g?.enabled == true ? (g?.state == "probing" ? "正在验证出口代理…" : "等待连接出口代理") : "选择下方代理端口即可开启 AI 出口防护")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.primaryText)
+                    Text("仅受保护的 AI 服务走此出口，断线或地区漂移自动断网防漏")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.mutedText)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 7) {
+                if g?.enabled == true && hasUpstream {
+                    Button {
+                        store.probeGuardNow()
+                    } label: {
+                        Text(store.guardToast ?? "重新校验")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.secondaryText)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.subtleBg))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(palette.hairline, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if canCollapse {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            isEditingProxy.toggle()
+                        }
+                        if isEditingProxy {
+                            Task { detectedProxies = await GuardLauncher.detectLocalProxies() }
+                        }
+                    } label: {
+                        Text(isEditingProxy ? "完成" : "更改")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(isEditingProxy ? palette.blue : palette.secondaryText)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(isEditingProxy ? palette.blue.opacity(0.14) : palette.subtleBg)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(isEditingProxy ? palette.blue.opacity(0.35) : palette.hairline, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var proxyEditorDrawer: some View {
+        let g = guardStatus
+        let trimmedInput = upstreamInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            if !detectedProxies.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("选择本机出口代理（点选立即生效）")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.mutedText)
+
+                    VStack(spacing: 6) {
+                        ForEach(detectedProxies) { item in
+                            let selected = trimmedInput == item.address && g?.enabled == true
+                            Button {
+                                upstreamInput = item.address
+                                let keepCountries = (item.address == g?.upstreamAddr) ? (g?.allowedCountries ?? []) : []
+                                applyGuard(enabled: true, countries: keepCountries, sysProxy: g?.systemProxy ?? true)
+                            } label: {
+                                HStack(spacing: 9) {
+                                    Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(selected ? palette.green : palette.mutedText)
+
+                                    Text(item.address)
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(palette.primaryText)
+
+                                    Text(item.label)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(palette.secondaryText)
+
+                                    if item.recommended {
+                                        Text("推荐")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(palette.green)
+                                            .padding(.horizontal, 5.5)
+                                            .padding(.vertical, 1.5)
+                                            .background(Capsule().fill(palette.green.opacity(0.15)))
+                                    }
+
+                                    Spacer(minLength: 6)
+
+                                    Text(item.note)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.mutedText)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(selected ? palette.selectedRowBg : palette.subtleBg)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(selected ? palette.green.opacity(0.35) : palette.hairline, lineWidth: 1)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("其他代理地址，例如 socks5://127.0.0.1:1080", text: $upstreamInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(palette.primaryText)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.subtleBg))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.hairline, lineWidth: 1))
+                    .onSubmit { saveUpstreamAndEnable() }
+
+                Button {
+                    saveUpstreamAndEnable()
+                } label: {
+                    Text(g?.enabled == true ? "应用" : "开启防护")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.blue)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.blue.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+                .disabled(trimmedInput.isEmpty)
+                .opacity(trimmedInput.isEmpty ? 0.45 : 1)
+            }
+
+            Rectangle().fill(palette.hairline).frame(height: 1)
+
+            Button {
+                toggleCurrentCountryLock()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isCountryLocked ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 14))
+                        .foregroundStyle(isCountryLocked ? palette.green : palette.mutedText)
+                    Text(countryLockLabel)
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.secondaryText)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(upstreamCountryCode.isEmpty && !isCountryLocked)
+            .opacity((upstreamCountryCode.isEmpty && !isCountryLocked) ? 0.5 : 1)
         }
     }
 
@@ -916,6 +1106,7 @@ struct ProxyGuardView: View {
             noticeIsError = false
             noticeShowSourceCopy = on
             noticeText = on ? "已写入 ~/.zshrc，新开终端即生效" : "已移除 ~/.zshrc 中的代理配置"
+            Task { await refreshDoctor(force: true) }
         case .failure(let err):
             noticeIsError = true
             noticeShowSourceCopy = false
@@ -1204,6 +1395,61 @@ struct ProxyGuardView: View {
             return reason
         }
         return nil
+    }
+
+    private func doctorFingerprint(for g: GuardStatus?) -> String {
+        guard let g else { return "nil" }
+        let cc = g.allowedCountries.joined(separator: ",")
+        let fb = g.fallbackProxy ?? ""
+        let sp = g.systemProxy ?? false
+        return "\(g.enabled)|\(g.upstreamAddr)|\(fb)|\(cc)|\(g.failClosed)|\(sp)|\(g.healthy)|\(g.state)|\(GuardLauncher.isShellEnvEnabled)"
+    }
+
+    private func refreshDoctor(force: Bool) async {
+        let fp = doctorFingerprint(for: guardStatus)
+        if !force && fp == lastDoctorFingerprint && doctorResult != nil {
+            return
+        }
+        lastDoctorFingerprint = fp
+        let res = await GuardLauncher.runDoctor()
+        await MainActor.run {
+            doctorResult = res
+        }
+    }
+
+    private func applyRecommendedSetup() {
+        guard !isApplyingRecommendation else { return }
+        isApplyingRecommendation = true
+        Task {
+            let result = await GuardLauncher.runRecommendedSetup()
+            let updatedProxies = await GuardLauncher.detectLocalProxies()
+            let updatedDoctor = await GuardLauncher.runDoctor()
+            await MainActor.run {
+                isApplyingRecommendation = false
+                detectedProxies = updatedProxies
+                doctorResult = updatedDoctor
+                lastDoctorFingerprint = doctorFingerprint(for: guardStatus)
+                shellEnvEnabled = GuardLauncher.isShellEnvEnabled
+                cliInstalled = GuardLauncher.isCLIInstalled
+                aiInterfaceInstalled = GuardLauncher.isAIInterfaceInstalled
+                switch result {
+                case .success(let res):
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        isEditingProxy = false
+                    }
+                    noticeIsError = false
+                    let shellChanged = (res.shellChanged == true)
+                    noticeShowSourceCopy = shellChanged
+                    noticeText = shellChanged
+                        ? "已按推荐方案完成配置并更新 ~/.zshrc"
+                        : "已按推荐方案完成配置"
+                case .failure(let err):
+                    noticeIsError = true
+                    noticeShowSourceCopy = false
+                    noticeText = err.localizedDescription
+                }
+            }
+        }
     }
 
     private func syncFromStatus(force: Bool, previous: GuardStatus? = nil) {

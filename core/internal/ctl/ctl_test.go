@@ -49,8 +49,8 @@ func TestAnalyzeDetectsPortSwapAndVPNRecommendation(t *testing.T) {
 
 	env := HostEnv{
 		DetectedProxies: []DetectedProxy{
-			{Address: "127.0.0.1:17890", Port: 17890, Label: "Clash 专属", Dedicated: true},
-			{Address: "127.0.0.1:7897", Port: 7897, Label: "Clash Verge", Dedicated: false},
+			{Address: "127.0.0.1:17890", Port: 17890, Label: "独立专线", Dedicated: true},
+			{Address: "127.0.0.1:7897", Port: 7897, Label: "默认分流口", Dedicated: false},
 		},
 		HasVPN:        true,
 		VPNInterfaces: []string{"utun8 (172.27.28.183)"},
@@ -99,8 +99,8 @@ func TestAnalyzeRecommendsProxyFallbackWithoutVPN(t *testing.T) {
 
 	env := HostEnv{
 		DetectedProxies: []DetectedProxy{
-			{Address: "127.0.0.1:17890", Port: 17890, Label: "Clash 专属", Dedicated: true},
-			{Address: "127.0.0.1:7897", Port: 7897, Label: "Clash Verge", Dedicated: false},
+			{Address: "127.0.0.1:17890", Port: 17890, Label: "独立专线", Dedicated: true},
+			{Address: "127.0.0.1:7897", Port: 7897, Label: "默认分流口", Dedicated: false},
 		},
 		HasVPN:   false,
 		ShellEnv: ShellEnvState{Enabled: true, ListenPort: 18900},

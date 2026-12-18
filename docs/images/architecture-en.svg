@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-label="FlowTap Routing and Audit Architecture">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#111318"/>
+      <stop offset="100%" stop-color="#181C24"/>
+    </linearGradient>
+    <radialGradient id="blueGlow" cx="50%" cy="35%" r="55%">
+      <stop offset="0%" stop-color="#0A84FF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0A84FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="guardCard" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1C2738"/>
+      <stop offset="100%" stop-color="#161D29"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3B9EFF"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#30D158"/>
+    </marker>
+    <marker id="arrowGray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#8E8E93"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#FF9F0A"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Inter, sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace; }
+      .title { fill: #F5F5F7; font-size: 14.5px; font-weight: 600; }
+      .subtitle { fill: #9A9AA3; font-size: 11.5px; }
+      .badge { font-size: 10.5px; font-weight: 600; }
+      .sec-label { fill: #8E8E93; font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; }
+      .edge-label { fill: #C7C7CC; font-size: 10.5px; font-weight: 500; }
+    </style>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="0.5" y="0.5" width="1119" height="559" rx="18" fill="url(#bgGrad)" stroke="#2A2F3A" stroke-width="1"/>
+  <rect x="1" y="1" width="1118" height="558" rx="18" fill="url(#blueGlow)"/>
+
+  <!-- Header -->
+  <text x="36" y="42" class="sans" fill="#F5F5F7" font-size="18" font-weight="700">FlowTap Routing &amp; Audit Architecture</text>
+  <text x="36" y="63" class="sans" fill="#8E8E93" font-size="12">Isolate protected AI services without slowing down intranet or daily browsing · Country Lock + Fail-Closed + Read-Only pktap</text>
+
+  <!-- Column Headers -->
+  <text x="36" y="102" class="sans sec-label">1. TRAFFIC ENTRY</text>
+  <text x="330" y="102" class="sans sec-label">2. FLOWTAP LOCAL GATEWAY</text>
+  <text x="720" y="102" class="sans sec-label">3. SPLIT EGRESS ROUTING</text>
+
+  <!-- Left Column: Entry 1 - Browser / Desktop Apps -->
+  <rect x="36" y="116" width="236" height="114" rx="12" fill="#1D2028" stroke="#303644" stroke-width="1"/>
+  <text x="54" y="143" class="sans title">Browsers &amp; Desktop Apps</text>
+  <text x="54" y="164" class="sans subtitle">Chrome · IDEs · AI Desktop Clients</text>
+  <rect x="54" y="179" width="154" height="22" rx="6" fill="#0A84FF" fill-opacity="0.16" stroke="#0A84FF" stroke-opacity="0.35"/>
+  <text x="131" y="194" text-anchor="middle" class="mono badge" fill="#5AC8FA">macOS PAC Routing</text>
+  <text x="54" y="218" class="sans subtitle">Only matched AI hosts hit FlowTap</text>
+
+  <!-- Left Column: Entry 2 - Terminal / CLIs -->
+  <rect x="36" y="252" width="236" height="114" rx="12" fill="#1D2028" stroke="#303644" stroke-width="1"/>
+  <text x="54" y="279" class="sans title">Terminal CLIs &amp; Scripts</text>
+  <text x="54" y="300" class="mono subtitle">claude · codex · gemini · curl</text>
+  <rect x="54" y="315" width="174" height="22" rx="6" fill="#30D158" fill-opacity="0.15" stroke="#30D158" stroke-opacity="0.35"/>
+  <text x="141" y="330" text-anchor="middle" class="mono badge" fill="#30D158">~/.zshrc · flowtap-lock</text>
+  <text x="54" y="354" class="sans subtitle">HTTPS_PROXY=127.0.0.1:18900</text>
+
+  <!-- Center Column: FlowTap Local Guard Gateway -->
+  <rect x="330" y="116" width="320" height="250" rx="14" fill="url(#guardCard)" stroke="#2F5A8F" stroke-width="1.4"/>
+  <text x="350" y="146" class="sans" fill="#F5F5F7" font-size="15.5" font-weight="700">FlowTap Guard Gateway</text>
+  <rect x="562" y="128" width="68" height="22" rx="11" fill="#0A84FF" fill-opacity="0.22" stroke="#3B9EFF" stroke-opacity="0.5"/>
+  <text x="596" y="143" text-anchor="middle" class="mono badge" fill="#70B8FF">:18900</text>
+  <text x="350" y="167" class="sans subtitle">HTTP CONNECT + SOCKS5h · Managed PAC</text>
+
+  <!-- Inner Box 1: Curated Domain Ruleset -->
+  <rect x="350" y="184" width="280" height="72" rx="9" fill="#141820" stroke="#2D3546"/>
+  <text x="365" y="206" class="sans" fill="#F5F5F7" font-size="12.5" font-weight="600">Per-Service Domain Rules + Guardrails</text>
+  <text x="365" y="226" class="mono subtitle">Claude · OpenAI · Gemini · Custom</text>
+  <text x="365" y="244" class="sans subtitle">Blocks risky wildcards (e.g. *.googleapis.com)</text>
+
+  <!-- Inner Box 2: Country Lock + Fail-Closed -->
+  <rect x="350" y="270" width="280" height="78" rx="9" fill="#141820" stroke="#2B4B38"/>
+  <text x="365" y="292" class="sans" fill="#30D158" font-size="12.5" font-weight="600">Country Lock + Fail-Closed Breaker</text>
+  <text x="365" y="313" class="sans subtitle">Continuously verifies upstream exit IP &amp; region</text>
+  <text x="365" y="332" class="sans" fill="#FF6961" font-size="11.5">Offline or region drift → 503 block, never direct</text>
+
+  <!-- Right Column: Exit 1 - AI Dedicated Proxy -->
+  <rect x="720" y="116" width="364" height="114" rx="12" fill="#16241D" stroke="#2B6B40" stroke-width="1.3"/>
+  <rect x="980" y="130" width="88" height="22" rx="11" fill="#30D158" fill-opacity="0.2" stroke="#30D158" stroke-opacity="0.5"/>
+  <text x="1024" y="145" text-anchor="middle" class="sans badge" fill="#30D158">US Locked</text>
+  <text x="740" y="145" class="sans title">Dedicated AI Proxy Line</text>
+  <text x="740" y="168" class="mono" fill="#6BE688" font-size="12.5">127.0.0.1:17890 · Single-Node Pin</text>
+  <text x="740" y="191" class="sans subtitle">Bypasses Clash Rule/Global switches; zero drift</text>
+  <text x="740" y="211" class="mono subtitle">Demo Exit: 198.51.100.42 (US · AS64512)</text>
+
+  <!-- Right Column: Exit 2 - Non-AI Traffic -->
+  <rect x="720" y="252" width="364" height="114" rx="12" fill="#1D2028" stroke="#303644" stroke-width="1"/>
+  <text x="740" y="280" class="sans title">Other Traffic (Intranet · Local · Web)</text>
+  <text x="740" y="303" class="sans" fill="#C7C7CC" font-size="11.5">• With VPN: <tspan fill="#5AC8FA" font-weight="600">DIRECT</tspan> — zero proxy hop, full speed</text>
+  <text x="740" y="325" class="sans" fill="#C7C7CC" font-size="11.5">• Without VPN: <tspan fill="#FF9F0A" font-weight="600">Rule Proxy :7897</tspan> fallback</text>
+  <text x="740" y="347" class="sans subtitle">LAN / loopback always direct; falls back if offline</text>
+
+  <!-- Bottom Row: Observability & AI Control Plane -->
+  <rect x="36" y="404" width="510" height="122" rx="12" fill="#191C23" stroke="#2D3240" stroke-width="1"/>
+  <text x="56" y="432" class="sans title">Read-Only Traffic Auditor (flowtapd · Go 1.24 Daemon)</text>
+  <text x="56" y="455" class="sans subtitle">• Passive macOS pktap tap — zero inline bottleneck or packet drop</text>
+  <text x="56" y="476" class="sans subtitle">• DNS + TLS SNI + PID attribution, offline GeoIP &amp; direct-leak alerts</text>
+  <text x="56" y="497" class="sans subtitle">• Ignored domains &amp; processes (suppresses Android emulators / VMs)</text>
+  <text x="56" y="516" class="mono" fill="#6E7685" font-size="10.5">IPC: /var/run/flowtapd.sock (NDJSON)</text>
+
+  <rect x="574" y="404" width="510" height="122" rx="12" fill="#191C23" stroke="#2D3240" stroke-width="1"/>
+  <text x="594" y="432" class="sans title">Dual Control: Native SwiftUI App + AI CLI / Skill</text>
+  <text x="594" y="455" class="sans subtitle">• Menu bar &amp; dashboard: one-click setup, collapsible services, live flows</text>
+  <text x="594" y="476" class="mono subtitle">• flowtap doctor --json  /  flowtap setup --preset auto --dry-run</text>
+  <text x="594" y="497" class="sans subtitle">• Built-in Agent Skill + automatic config.yaml.bak rollback safety</text>
+  <text x="594" y="516" class="mono" fill="#6E7685" font-size="10.5">CLI: ~/.local/bin/flowtap  ·  Skill: ~/.agents/skills/flowtap/SKILL.md</text>
+
+  <!-- Arrows: Left -> Center -->
+  <path d="M 272 173 L 323 173" fill="none" stroke="#3B9EFF" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <path d="M 272 309 L 323 309" fill="none" stroke="#30D158" stroke-width="2" marker-end="url(#arrowGreen)"/>
+
+  <!-- Arrows: Center -> Right -->
+  <path d="M 650 173 L 713 173" fill="none" stroke="#30D158" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
+  <text x="682" y="163" text-anchor="middle" class="sans edge-label" fill="#30D158">AI Match</text>
+
+  <path d="M 650 309 L 713 309" fill="none" stroke="#8E8E93" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arrowGray)"/>
+  <text x="682" y="299" text-anchor="middle" class="sans edge-label" fill="#9A9AA3">Non-AI</text>
+
+  <!-- Vertical dashed links -->
+  <path d="M 468 366 L 468 398" fill="none" stroke="#FF9F0A" stroke-width="1.6" stroke-dasharray="4,4" marker-end="url(#arrowAmber)"/>
+  <text x="458" y="388" text-anchor="end" class="sans" fill="#FF9F0A" font-size="10.5">Passive Audit</text>
+  <path d="M 604 404 L 604 372" fill="none" stroke="#3B9EFF" stroke-width="1.6" stroke-dasharray="4,4" marker-end="url(#arrowBlue)"/>
+  <text x="614" y="388" class="sans" fill="#5AC8FA" font-size="10.5">IPC Control</text>
+</svg>

@@ -27,8 +27,8 @@ if [[ -d "$CLT_SDK26" ]] && [[ "$(xcode-select -p 2>/dev/null || true)" == "/Lib
   SDK_FLAGS=(--sdk "$CLT_SDK26")
 fi
 
-swift build -c release "${SDK_FLAGS[@]}"
-BIN_PATH="$(swift build -c release "${SDK_FLAGS[@]}" --show-bin-path)/FlowTap"
+swift build -c release ${SDK_FLAGS[@]+"${SDK_FLAGS[@]}"}
+BIN_PATH="$(swift build -c release ${SDK_FLAGS[@]+"${SDK_FLAGS[@]}"} --show-bin-path)/FlowTap"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Error: compiled binary not found at $BIN_PATH" >&2
   exit 1

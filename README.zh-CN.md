@@ -6,13 +6,14 @@
 
   <p>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-111113?style=flat-square&logo=apple&logoColor=white" alt="macOS 14.0+" />
+    <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-30D158?style=flat-square&logo=apple&logoColor=white" alt="Apple Silicon (arm64)" />
     <img src="https://img.shields.io/badge/UI-SwiftUI%206-0A84FF?style=flat-square&logo=swift&logoColor=white" alt="SwiftUI 6" />
     <img src="https://img.shields.io/badge/Core-Go%201.24-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.24" />
-    <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%2F%20Intel-30D158?style=flat-square" alt="Apple Silicon / Intel" />
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-6E6E73?style=flat-square" alt="MIT License" /></a>
   </p>
 
   <p>
-    <a href="./README.md">English</a> · <strong>简体中文</strong>
+    <a href="./README.md">English</a> · <strong>简体中文</strong> · <a href="https://github.com/kuebyte/flowtap/releases/download/latest/FlowTap.dmg"><strong>下载最新 DMG（Apple Silicon）</strong></a>
   </p>
 </div>
 
@@ -99,12 +100,22 @@ FlowTap 的做法很简单：**只管你选中的 AI 服务**——实时看清�
 
 ## 快速开始
 
-### 环境要求
+### 方式一：直接下载安装包（推荐 · Apple Silicon）
 
-- **macOS 14.0 (Sonoma) 及以上**（Apple Silicon / Intel 均可）
-- **Go 1.24+** 与 **Swift 6**（Xcode 16+ 或对应 Command Line Tools）
+每次推送到 `main` 分支都会由 GitHub Actions 自动测试、构建并替换最新的 Apple Silicon（M 芯片，`arm64`）安装包：
 
-### 从源码构建与运行
+- **最新版直链**：[FlowTap.dmg（Latest · Apple Silicon）](https://github.com/kuebyte/flowtap/releases/download/latest/FlowTap.dmg)
+- **全部版本与 SHA-256 校验**：[GitHub Releases](https://github.com/kuebyte/flowtap/releases)
+
+打开 `FlowTap.dmg` 将 `FlowTap.app` 拖入「应用程序（`/Applications`）」。由于应用采用本地自签名，首次打开若遇到 macOS Gatekeeper 提示「无法验证开发者」或「已损坏」，在终端执行一次以下命令即可正常启动：
+
+```bash
+xattr -cr /Applications/FlowTap.app
+```
+
+### 方式二：从源码构建与运行
+
+- **环境要求**：macOS 14.0 (Sonoma) 及以上、Go 1.24+、Swift 6（Xcode 16+ 或对应 Command Line Tools）
 
 ```bash
 git clone https://github.com/kuebyte/flowtap.git
@@ -180,3 +191,9 @@ flowtap/
 - **完全本地运行**：所有抓包审计、GeoIP 查询与代理转发均在本机完成，不收集也不上传任何访问日志或个人配置；
 - **配置护栏与可回滚**：所有写入均通过本地 Unix Socket IPC 校验并自动保留 `config.yaml.bak`，支持 `flowtap rollback` 一键恢复；
 - **无残留退出**：关闭代理防护总开关或退出 FlowTap 时，自动清理托管的系统 PAC 配置，恢复电脑原有网络设置。
+
+---
+
+## 开源协议
+
+基于 [MIT License](./LICENSE) 开源。

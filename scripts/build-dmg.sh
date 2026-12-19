@@ -17,13 +17,23 @@ ln -s /Applications "$STAGE_DIR/Applications"
 
 rm -f "$DMG_PATH"
 echo "==> Creating compressed DMG at $DMG_PATH ..."
-hdiutil create \
-  -volname "FlowTap" \
-  -srcfolder "$STAGE_DIR" \
-  -ov \
-  -format UDZO \
-  -imagekey zlib-level=9 \
-  "$DMG_PATH" >/dev/null
+for attempt in 1 2 3; do
+  if hdiutil create \
+    -volname "FlowTap" \
+    -srcfolder "$STAGE_DIR" \
+    -ov \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    "$DMG_PATH" >/dev/null; then
+    break
+  fi
+  if [[ "$attempt" -eq 3 ]]; then
+    echo "Error: hdiutil create failed after 3 attempts" >&2
+    exit 1
+  fi
+  echo "==> hdiutil busy, retrying ($attempt/3)..."
+  sleep 2
+done
 
 echo "==> Verifying DMG integrity..."
 hdiutil verify "$DMG_PATH" >/dev/null

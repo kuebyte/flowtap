@@ -6,13 +6,14 @@
 
   <p>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-111113?style=flat-square&logo=apple&logoColor=white" alt="macOS 14.0+" />
+    <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-30D158?style=flat-square&logo=apple&logoColor=white" alt="Apple Silicon (arm64)" />
     <img src="https://img.shields.io/badge/UI-SwiftUI%206-0A84FF?style=flat-square&logo=swift&logoColor=white" alt="SwiftUI 6" />
     <img src="https://img.shields.io/badge/Core-Go%201.24-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.24" />
-    <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%2F%20Intel-30D158?style=flat-square&logo=apple&logoColor=white" alt="Apple Silicon / Intel" />
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-6E6E73?style=flat-square" alt="MIT License" /></a>
   </p>
 
   <p>
-    <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
+    <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a> · <a href="https://github.com/kuebyte/flowtap/releases/download/latest/FlowTap.dmg"><strong>Download Latest DMG (Apple Silicon)</strong></a>
   </p>
 </div>
 
@@ -99,12 +100,22 @@ Not sure which mode fits your current network? Click **One-Click Recommended Set
 
 ## Quick Start
 
-### Requirements
+### Option 1: Download Prebuilt DMG (Recommended · Apple Silicon)
 
-- **macOS 14.0 (Sonoma) or later** (Apple Silicon & Intel)
-- **Go 1.24+** and **Swift 6** (Xcode 16+ or matching Command Line Tools)
+Every push to `main` automatically builds and updates the latest Apple Silicon (`arm64`) installer via GitHub Actions:
 
-### Build & Run from Source
+- **Direct download**: [FlowTap.dmg (Latest · Apple Silicon)](https://github.com/kuebyte/flowtap/releases/download/latest/FlowTap.dmg)
+- **All releases & SHA-256 checksums**: [GitHub Releases](https://github.com/kuebyte/flowtap/releases)
+
+Open `FlowTap.dmg` and drag `FlowTap.app` into `/Applications`. Because the bundle is ad-hoc signed (no paid Apple Developer certificate), if macOS Gatekeeper warns that the app cannot be verified on first launch, run this once:
+
+```bash
+xattr -cr /Applications/FlowTap.app
+```
+
+### Option 2: Build & Run from Source
+
+- **Requirements**: macOS 14.0 (Sonoma) or later, Go 1.24+, Swift 6 (Xcode 16+ or Command Line Tools)
 
 ```bash
 git clone https://github.com/kuebyte/flowtap.git
@@ -180,3 +191,9 @@ flowtap/
 - **100% Local Execution**: All packet auditing, GeoIP lookups, and proxy routing stay strictly on your Mac—no telemetry, analytics, or log uploads;
 - **Guardrails & Instant Rollback**: Every write goes through Unix socket IPC validation and automatically saves `config.yaml.bak` so `flowtap rollback` can undo any change in one command;
 - **Clean Exit**: Disabling Proxy Guard or quitting FlowTap automatically restores your macOS system proxy configuration.
+
+---
+
+## License
+
+Released under the [MIT License](./LICENSE).

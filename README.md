@@ -1,14 +1,14 @@
 <div align="center">
   <img src="docs/images/app-icon.png" width="96" height="96" alt="FlowTap App Icon" />
   <h1>FlowTap</h1>
-  <p><strong>Lightweight macOS AI Traffic Auditor &amp; Egress Country Lock</strong></p>
-  <p>Isolate protected AI services onto a verified country exit—without slowing down intranet or daily browsing. Restores automatically on quit.</p>
+  <p><strong>macOS AI Account Anti-Ban Guard — Egress IP Lock, Leak Auditor &amp; IP Risk Check</strong></p>
+  <p>Pin Claude, OpenAI, and Gemini onto a verified country or exact IP with strict fail-closed protection—without slowing down intranet or daily browsing.</p>
 
   <p>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-111113?style=flat-square&logo=apple&logoColor=white" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-30D158?style=flat-square&logo=apple&logoColor=white" alt="Apple Silicon (arm64)" />
     <img src="https://img.shields.io/badge/UI-SwiftUI%206-0A84FF?style=flat-square&logo=swift&logoColor=white" alt="SwiftUI 6" />
-    <img src="https://img.shields.io/badge/Core-Go%201.24-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.24" />
+    <img src="https://img.shields.io/badge/Core-Go%201.27-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-6E6E73?style=flat-square" alt="MIT License" /></a>
   </p>
 
@@ -20,20 +20,23 @@
 <br />
 
 <p align="center">
-  <img src="docs/images/hero-preview.png" alt="FlowTap Main Dashboard and Menu Bar Popover" width="100%" />
+  <img src="docs/images/hero-preview.png" alt="FlowTap Overview, Menu Bar Popover, and Exit IP Quality Inspector" width="100%" />
 </p>
 
 ---
 
 ## Why FlowTap?
 
-When you use browsers, IDEs, and terminal CLIs (such as Claude Code, Codex, and Gemini CLI) on macOS, three annoying issues happen all the time:
+**Your proxy client (e.g. Clash) gets you online; FlowTap keeps your AI accounts from getting banned.**
 
-- **Silent traffic leaks**: A terminal child process, script, or background helper ignores your proxy and calls an AI endpoint directly from your local IP without warning;
-- **Region drift on proxy switches**: Switching your proxy app back to Rule mode or picking a different node quietly moves AI traffic to an unintended country, risking account flags;
-- **Global proxy slowdown**: Routing your entire machine through an overseas node just to protect AI services slows down intranet, local tools, and everyday browsing—and burns proxy bandwidth.
+Even when you already run Clash (System Proxy or TUN), everyday habits easily trigger AI account bans:
 
-FlowTap keeps it simple: **it only manages the AI services you select**—showing every process's real egress IP in real time and locking AI traffic to your target country (blocking with `503` instead of falling back to direct if the proxy drops or drifts). **Everything else stays untouched**, going direct or continuing through your normal rule-based proxy.
+- **Accidental node switches & region drift**: Switching Clash to another region for video or speed quietly moves background Claude Code / Cursor / ChatGPT traffic to a restricted or different country;
+- **Silent direct leaks**: A proxy-unaware CLI, IDE plugin, MCP server, or dropped proxy falls back to your real local IP without warning;
+- **Global TUN slowdown**: Turning on full-machine TUN just so proxy-unaware AI CLIs work slows down downloads, intranet, and normal browsing;
+- **Dirty or challenged exit IPs**: Proxy apps only show latency (`ms`)—they never tell you whether an exit IP is flagged as datacenter/proxy, broadcast-mismatched, or hitting Cloudflare challenges on Claude / OpenAI / Gemini.
+
+FlowTap sits cleanly in front of your AI traffic as a **fail-closed egress lock, leak auditor, and exit IP quality inspector**—leaving everything else untouched at full speed.
 
 ---
 
@@ -41,60 +44,46 @@ FlowTap keeps it simple: **it only manages the AI services you select**—showin
 
 | Feature | Details |
 |---|---|
-| **Country Lock + Fail-Closed** | Continuously verifies the upstream proxy's real exit IP and country; blocks immediately (`503`) if the proxy goes down or drifts to another region—never silently falls back to direct |
-| **Zero-Slowdown Split Routing** | Browsers & desktop apps use macOS PAC to route only matched AI domains; terminal CLIs route through `~/.zshrc` automatically, with optional per-service upstream port overrides |
-| **Read-Only `pktap` Traffic Audit** | Passive Go daemon taps macOS `pktap` with DNS + TLS SNI + PID attribution, highlighting direct leaks and off-region exits in real time with zero inline slowdown |
-| **Curated Rulesets + Guardrails** | Ships with hot-updatable [`rulesets/ai-domains.json`](rulesets/ai-domains.json) (Claude / OpenAI / Gemini); built-in guardrails block risky wildcards like `*.googleapis.com`, and noisy processes (e.g. Android emulators) are ignored by default |
-| **One-Click Diagnostics & AI Control Plane** | Built-in `flowtap doctor / setup / rollback` CLI and [`SKILL.md`](skills/flowtap/SKILL.md) let you—or any AI coding agent—inspect issues, preview diffs (`--dry-run`), and apply the recommended setup safely |
-| **Native & Lightweight** | SwiftUI + AppKit menu bar status indicator, Apple Native & Geek Monochrome themes with Light/Dark mode, single self-contained `.app` bundle, and automatic system proxy cleanup on exit |
+| **Strict Country / Exact IP Lock** | Locks AI traffic to your target country or exact IP with **strict first-packet fail-closed** (`503` while probing, offline, or drifted—never silently falls back to direct) |
+| **Exit IP Quality & AI Risk Check** | Zero-API-key inspection combining `proxycheck`, `ip-api`, and `Cloudflare` (`Residential` vs `Hosting`, 0–100 risk score, native vs broadcast check) plus live reachability & Cloudflare-challenge probes against **Claude / OpenAI / Gemini** (cached 6h per IP) |
+| **Clash Verge One-Click Link + Hot-Reload** | Automatically syncs AI rules (`RULE-SET,flowtap-ai`) and pins a dedicated `:17890` listener to your chosen node with instant Mihomo hot-reload—preserves live Clash TUN/mode, auto-rollbacks if `:17890` fails, zero manual Clash refresh needed |
+| **AI-Only Selective TUN (`198.19.0.0/16`)** | Optional lightweight `utun` + `/etc/resolver` that transparently captures proxy-unaware CLIs, IDEs, and MCP servers and forces QUIC fallback to TCP—while keeping **0% of non-AI / intranet / download traffic** off the TUN (automatically yields when Clash TUN is active) |
+| **Blocked-Flow Audit & Native Alerts** | Passive read-only `pktap` daemon attributes DNS + TLS SNI + PID in real time, records every intercepted request in the **Blocked** tab, and fires throttled macOS notifications on blocks or direct leaks |
+| **Safe & Minimal macOS Experience** | Streamlined 3-tab native SwiftUI 6 app (`Overview` / `Flows` / `Services`), 15s dual-probe safe-rollback guard, automatic network restore on quit (with optional *Keep Blocking on Quit*), plus full CLI & bundled Agent Skill |
 
 ---
 
 ## Screenshots
 
-### Real-Time Traffic Audit & Direct-Leak Alerts
-Aggregates requests to AI services across terminals, IDEs, and browsers with service/path filters, detail & summary views, custom timer resets, and right-click domain/process ignore controls.
+### Real-Time Traffic Audit, Blocked Log & Direct-Leak Alerts
+Aggregates AI requests across terminals, IDEs, and browsers with service & path filters (`All` / `Proxy` / `Direct` / `Blocked`), detail & summary views, timer reset, and right-click domain/process ignore controls.
 
 <p align="center">
-  <img src="docs/images/live-flows.png" alt="FlowTap Real-Time Flow Audit View" width="100%" />
+  <img src="docs/images/live-flows.png" alt="FlowTap Real-Time Flow Audit and Blocked Request Log" width="100%" />
 </p>
 
 ### Collapsible Service Rulesets & Noise Suppression
-Manage monitored services with collapsible domain lists, one-click remote ruleset updates, and separate Ignored Domains and Ignored Processes (`*` wildcard support).
+Manage monitored services with collapsible domain chips, one-click remote ruleset updates ([`rulesets/ai-domains.json`](rulesets/ai-domains.json)), guardrail protection against overly broad wildcards, and separate Ignored Domains / Ignored Processes (`*` wildcards).
 
 <p align="center">
-  <img src="docs/images/rules-config.png" alt="FlowTap Monitored Services and Ruleset View" width="100%" />
+  <img src="docs/images/rules-config.png" alt="FlowTap Monitored Services and Ruleset Management" width="100%" />
 </p>
 
 ---
 
-## Architecture & Recommended Setups
+## Architecture & Pairing with Clash
 
 <p align="center">
-  <img src="docs/images/architecture-en.svg" alt="FlowTap Routing and Audit Architecture" width="100%" />
+  <img src="docs/images/architecture-en.svg" alt="FlowTap AI Anti-Ban and Split Routing Architecture" width="100%" />
 </p>
 
-### Recommended Configurations by Network Environment
+### How FlowTap Pairs with Clash
 
-| Your Network Setup | AI Exit (Top Card) | Other Traffic | Local Proxy Client (e.g. Clash) |
-|---|---|---|---|
-| **Active Global VPN** | `127.0.0.1:17890` (Dedicated Line) | **`Direct`** | Keep running in background (System Proxy & TUN off) |
-| **No VPN, Local Proxy Only** | `127.0.0.1:17890` (Dedicated Line) | **`Fallback Proxy` → `127.0.0.1:7897`** | Switch to **Rule Mode** (System Proxy & TUN off) |
-| **Quit FlowTap / Guard Off** | Disabled | Restores macOS PAC & `~/.zshrc` | 100% back to your original network setup |
-
-> **Why pin a dedicated `:17890` listener?**
-> Adding a dedicated single-node listener under Clash / Mihomo `listeners:` ensures AI requests stay pinned to your target node even when you toggle Clash between Rule/Global modes or switch your main node to another region:
->
-> ```yaml
-> listeners:
->   - name: flowtap-proxy
->     type: mixed
->     port: 17890
->     listen: 127.0.0.1
->     proxy: YOUR_TARGET_NODE_NAME
-> ```
-
-Not sure which mode fits your current network? Click **One-Click Recommended Setup** in the Proxy Guard banner—or let `flowtap doctor` figure it out automatically.
+| Your Clash Setup | How FlowTap Works | Best For |
+|---|---|---|
+| **Clash System Proxy (Clash TUN OFF)** | Clash handles daily browsing; enable FlowTap **Clash Link** + **AI-Only Selective TUN** (`198.19.0.0/16`) for proxy-unaware CLIs / IDEs / MCP | Fastest daily speed + full coverage for all AI CLIs without global TUN slowdown |
+| **Clash TUN ON** | FlowTap automatically yields TUN (no dual-TUN conflict) and acts as a **fail-closed AI gate** behind Clash (`RULE-SET,flowtap-ai → :18900 → :17890`) | Zero-effort protection while keeping your existing Clash TUN workflow |
+| **Standalone (No Clash / Global VPN)** | FlowTap manages macOS PAC + `~/.zshrc` + optional AI-Only TUN directly; other traffic goes `Direct` or to a fallback proxy | Clean standalone split routing with automatic cleanup on quit |
 
 ---
 
@@ -102,12 +91,12 @@ Not sure which mode fits your current network? Click **One-Click Recommended Set
 
 ### Option 1: Download Prebuilt DMG (Recommended · Apple Silicon)
 
-Every push to `main` automatically builds and updates the latest Apple Silicon (`arm64`) installer via GitHub Actions:
+Every push to `main` builds and updates the latest Apple Silicon (`arm64`) DMG via GitHub Actions:
 
 - **Direct download**: [FlowTap.dmg (Latest · Apple Silicon)](https://github.com/kuebyte/flowtap/releases/download/latest/FlowTap.dmg)
 - **All releases & SHA-256 checksums**: [GitHub Releases](https://github.com/kuebyte/flowtap/releases)
 
-Open `FlowTap.dmg` and drag `FlowTap.app` into `/Applications`. Because the bundle is ad-hoc signed (no paid Apple Developer certificate), if macOS Gatekeeper warns that the app cannot be verified on first launch, run this once:
+Open `FlowTap.dmg` and drag `FlowTap.app` into `/Applications`. Because the bundle is ad-hoc signed, if macOS Gatekeeper warns on first launch, run once:
 
 ```bash
 xattr -cr /Applications/FlowTap.app
@@ -115,7 +104,7 @@ xattr -cr /Applications/FlowTap.app
 
 ### Option 2: Build & Run from Source
 
-- **Requirements**: macOS 14.0 (Sonoma) or later, Go 1.24+, Swift 6 (Xcode 16+ or Command Line Tools)
+- **Requirements**: macOS 14.0 (Sonoma) or later, Go 1.27+, Swift 6 (Xcode 16+ or Command Line Tools)
 
 ```bash
 git clone https://github.com/kuebyte/flowtap.git
@@ -124,7 +113,7 @@ cd flowtap
 # (Optional) Download free offline DB-IP Country Lite database for offline GeoIP lookup
 make geoip
 
-# Build a single self-contained FlowTap.app (with embedded Go daemon, flags, and Skill) and launch
+# Build single self-contained FlowTap.app (embedded Go daemon, flags, Skill) and launch
 make run
 ```
 
@@ -137,33 +126,37 @@ make dmg    # Package and verify distributable build/FlowTap.dmg
 make clean  # Remove build artifacts
 ```
 
-> **First Launch**: FlowTap guides you through a one-time installation of its lightweight root `LaunchDaemon` (`/Library/LaunchDaemons/com.flowtap.daemon.plist`) for read-only `pktap` capture and macOS PAC management. After setup, daily launches and updates require zero password prompts.
+> **First Launch**: FlowTap guides you through a one-time installation of its lightweight root `LaunchDaemon` (`/Library/LaunchDaemons/com.flowtap.daemon.plist`) for read-only `pktap` capture, AI-Only TUN, and macOS PAC management. Daily launches and updates require zero password prompts.
 
 ---
 
 ## CLI & AI Agent Control Plane
 
-FlowTap reuses its embedded Go binary to expose a full control CLI (`--json` supported on every subcommand). In **Proxy Guard → Advanced Settings**, click **Install** to set up:
+Every CLI subcommand supports `--json`. In **Overview → Advanced**, click **Install CLI & Skill** to set up:
 
 - `~/.local/bin/flowtap` — unified control CLI
-- `~/.local/bin/flowtap-lock` — kernel-sandbox launcher (`flowtap-lock claude`) that blocks direct sockets and local DNS
+- `~/.local/bin/flowtap-lock` — kernel-sandbox launcher (`flowtap-lock claude`) blocking direct sockets and local DNS
 - `~/.agents/skills/flowtap/SKILL.md` — standard Agent Skill for Claude Code, Codex, Antigravity, and other coding agents
 
 ```bash
-# 1. Inspect proxy ports, VPN/TUN state, PAC, ~/.zshrc, and leak risks + get recommended command
+# 1. Inspect Clash Verge and link a pinned node with instant hot-reload
+flowtap clash inspect --json
+flowtap clash link --node "US-West-01"
+
+# 2. Check exit IP type, risk score (0-100), nativeness, and Claude/OpenAI/Gemini status
+flowtap ip-check
+flowtap ip-check --force --json
+
+# 3. Run dual connectivity self-check (general internet + guarded AI exit)
+flowtap self-check --json
+
+# 4. Diagnose network / apply recommended setup (supports --ip and --ai-tun)
 flowtap doctor --json
-
-# 2. Preview exact field-level changes before writing anything
 flowtap setup --preset auto --dry-run
-
-# 3. Apply the recommended configuration idempotently and verify live exit IP
 flowtap setup --preset auto
 
-# 4. Hot-update curated AI domain rulesets or suppress noisy background processes
+# 5. Hot-update curated AI rulesets or roll back immediately to config.yaml.bak
 flowtap ruleset update
-flowtap ignore-process add "qemu-system-*"
-
-# 5. Roll back immediately to the automatic pre-change backup (config.yaml.bak)
 flowtap rollback
 ```
 
@@ -174,9 +167,9 @@ flowtap rollback
 ```text
 flowtap/
 ├── app/                     # Native SwiftUI 6 + AppKit macOS app & menu bar popover
-├── core/                    # Go 1.24 core daemon (flowtapd)
-│   ├── cmd/flowtapd/        # Daemon, flowtap control CLI, and flowtap-lock entrypoint
-│   └── internal/            # pktap capture, DNS/SNI parser, proxy gateway, PAC, rulesets, ctl
+├── core/                    # Go 1.27 core daemon (flowtapd)
+│   ├── cmd/flowtapd/        # Daemon, flowtap CLI, and flowtap-lock entrypoint
+│   └── internal/            # pktap capture, Clash Verge link, AI-Only TUN, Guard gateway, IP quality check, rulesets, ctl
 ├── rulesets/                # Curated AI domain ruleset & guardrails (ai-domains.json)
 ├── skills/flowtap/          # Bundled AI Agent Skill template (SKILL.md)
 ├── configs/                 # Example YAML configuration (config.example.yaml)
@@ -188,9 +181,9 @@ flowtap/
 
 ## Privacy & Safety
 
-- **100% Local Execution**: All packet auditing, GeoIP lookups, and proxy routing stay strictly on your Mac—no telemetry, analytics, or log uploads;
-- **Guardrails & Instant Rollback**: Every write goes through Unix socket IPC validation and automatically saves `config.yaml.bak` so `flowtap rollback` can undo any change in one command;
-- **Clean Exit**: Disabling Proxy Guard or quitting FlowTap automatically restores your macOS system proxy configuration.
+- **Local-First Execution**: Packet auditing, GeoIP lookup, and proxy routing stay strictly on your Mac—no telemetry, analytics, or log uploads. External calls are limited to exit IP verification and on-demand IP quality checks (cached 6h per IP);
+- **Non-Invasive Clash Integration**: Clash linking only touches scoped AI rules (`// >>> FlowTap >>>` marker block in `Script.js`) with backup & one-click unlink—never modifies Clash's global TUN stack or DNS settings;
+- **Guardrails & Instant Rollback**: Every config change saves `config.yaml.bak` automatically (`flowtap rollback`), and quitting FlowTap cleans up managed PAC / `/etc/resolver` routes automatically unless *Keep Blocking on Quit* is explicitly enabled.
 
 ---
 

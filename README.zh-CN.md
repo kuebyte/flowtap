@@ -1,14 +1,14 @@
 <div align="center">
   <img src="docs/images/app-icon.png" width="96" height="96" alt="FlowTap App Icon" />
   <h1>FlowTap</h1>
-  <p><strong>专为 macOS 打造的轻量级 AI 流量审计与出口锁定工具</strong></p>
-  <p>只接管受保护的 AI 服务流量，锁死目标国家纯净出口；不拖慢内网与常规网页，退出即自动还原。</p>
+  <p><strong>macOS AI 账号防封管控工具 — 出口 IP 硬锁、泄露审计与 IP 质量体检</strong></p>
+  <p>将 Claude、OpenAI、Gemini 锁死在已校验的目标国家或精确 IP，宁断勿漏；不拖慢内网与日常上网。</p>
 
   <p>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-111113?style=flat-square&logo=apple&logoColor=white" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-30D158?style=flat-square&logo=apple&logoColor=white" alt="Apple Silicon (arm64)" />
     <img src="https://img.shields.io/badge/UI-SwiftUI%206-0A84FF?style=flat-square&logo=swift&logoColor=white" alt="SwiftUI 6" />
-    <img src="https://img.shields.io/badge/Core-Go%201.24-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.24" />
+    <img src="https://img.shields.io/badge/Core-Go%201.27-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-6E6E73?style=flat-square" alt="MIT License" /></a>
   </p>
 
@@ -20,20 +20,23 @@
 <br />
 
 <p align="center">
-  <img src="docs/images/hero-preview.png" alt="FlowTap 主窗口与状态栏预览" width="100%" />
+  <img src="docs/images/hero-preview.png" alt="FlowTap 主窗口、状态栏弹窗与出口 IP 体检弹层" width="100%" />
 </p>
 
 ---
 
 ## 为什么需要 FlowTap？
 
-在 macOS 上同时用浏览器、IDE 和终端（如 Claude Code、Codex、Gemini CLI 等）调用 AI 服务时，很容易遇到几个烦人的问题：
+**Clash 等代理软件负责让你“连得上”，FlowTap 负责让你的 AI 账号“不被封”。**
 
-- **漏流量不自知**：某个终端子进程、脚本或后台服务没吃上代理，直接拿本地 IP 连了 AI 接口，平时根本看不出来；
-- **节点一切，出口就飘**：代理客户端切回「规则模式」或临时换了别的地区节点，AI 请求跟着切地区，容易触发风控；
-- **为了防漏开全局，全机都变慢**：把整台电脑扔进海外代理，内网、本地服务和常规网页全被拖慢，还白白消耗代理流量。
+即使你已经在用 Clash（系统代理或 TUN），日常操作依然极易踩中 AI 封号雷区：
 
-FlowTap 的做法很简单：**只管你选中的 AI 服务**——实时看清每个进程的真实出口，并把 AI 请求锁死在目标国家（断线或漂移立刻拦截，绝不回落直连）；**其余流量完全不碰**，该直连继续直连，该走原有分流继续分流。
+- **手滑切节点、出口飘去受限地区**：平时切香港/日本节点看视频或提速，后台的 Claude Code / Cursor / ChatGPT 瞬间跨国换 IP，轻则吃盾重则封号；
+- **终端与子进程偷偷直连**：不认系统代理的 CLI、IDE 插件、MCP Server，或代理意外断开时静默回落直连，直接暴露真实本地 IP；
+- **开全机 TUN 拖慢日常网速**：为了照顾少数不认代理的 AI 工具被迫开全机 TUN，下载、内网、国内网站全部绕进虚拟网卡；
+- **分不清出口干不干净**：代理软件只显示延迟（ms），不会告诉你当前 IP 是住宅还是脏机房、是否广播 IP，以及对 Claude / OpenAI / Gemini 到底吃不吃盾。
+
+FlowTap 作为套在所有 AI 流量外面的**硬熔断出口锁 + 旁路审计 + IP 质量体检仪**，只管你选中的 AI 服务，其余日常流量完全不碰、满速直出。
 
 ---
 
@@ -41,60 +44,46 @@ FlowTap 的做法很简单：**只管你选中的 AI 服务**——实时看清�
 
 | 能力 | 说明 |
 |---|---|
-| **出口国家锁 + 断网防漏** | 持续校验上游代理的真实出口 IP 与归属国家；代理断线或地区漂移时立即返回 `503` 熔断拦截，绝不静默回落直连 |
-| **零拖慢按需分流** | 浏览器 / 桌面端通过 macOS PAC 仅拦截受保护 AI 域名；终端通过 `~/.zshrc` 自动分流，支持按服务单独指定上游端口 |
-| **只读 `pktap` 实时审计** | Go 后台进程基于 macOS `pktap` 旁路镜像抓包，结合 DNS + TLS SNI + PID 实时归因，红标高亮直连泄露与非目标出口 |
-| **精选规则集热更新 + 护栏** | 内置并支持一键更新 [`rulesets/ai-domains.json`](rulesets/ai-domains.json)（覆盖 Claude / OpenAI / Gemini）；护栏自动拦截 `*.googleapis.com` 等高危宽泛通配，默认忽略模拟器/虚拟机进程 |
-| **一键体检与 AI 控制面** | 内置 `flowtap doctor / setup / rollback` CLI 与标准 [`SKILL.md`](skills/flowtap/SKILL.md)，支持在界面或交由 AI 自动体检、预览 diff 并按推荐方案配置 |
-| **原生轻量体验** | 状态栏常驻显示实时出口国家，支持「苹果原生 / 极客黑灰」双风格与深浅色跟随系统，退出或关闭防护自动还原系统代理 |
+| **国家 / 精确 IP 硬锁 + 严格首包防漏** | 支持按国家或按精确 IP 锁死出口；校验未完成前首包即拦截，断线或出口漂移立即 `503` 硬熔断，绝不静默回落直连 |
+| **出口 IP 体检与三家 AI 风控实测** | 免 API Key 自动整合 `proxycheck`、`ip-api` 与 `Cloudflare`（识别住宅/机房/代理、0–100 风险分、原生 vs 广播一致性），并直测 **Claude / OpenAI / Gemini** 是否放行或吃盾（按 IP 本地缓存 6 小时） |
+| **Clash Verge 一键联动 + 即时热重载** | 自动注入 `RULE-SET,flowtap-ai` 与专属 `:17890` 单节点监听口，并触发 Mihomo 即时热重载（保留当前 TUN/模式、失败自动回滚），切节点免去手动刷新 Clash |
+| **AI 专属轻 TUN（`198.19.0.0/16`）** | 可选轻量 `utun` + `/etc/resolver`，仅吸纳 AI 域名并阻断 QUIC 回落 TCP，无痛接管不认代理的 CLI / IDE / MCP，**日常流量与内网 0% 经过 TUN**（检测到 Clash TUN 开启时自动退让避免冲突） |
+| **拦截留痕审计与原生系统通知** | 只读 `pktap` 旁路镜像抓包，结合 DNS + TLS SNI + PID 实时归因；「流量」页新增 **已拦截** 视图记录每次熔断，拦截或直连泄露时触发 macOS 原生通知 |
+| **极简原生体验与安全回滚** | 收敛为三标签原生 SwiftUI 6 界面（总览 / 流量 / 服务），切换接管方式自动 15 秒双探针自检超时回滚，退出默认自动恢复网络（亦可选「退出后保持阻断」） |
 
 ---
 
 ## 界面预览
 
-### 实时流量审计与直连泄露告警
-聚合终端、IDE 与浏览器等所有客户端对 AI 服务的请求，支持按服务/路径筛选、明细与汇总视图切换、从指定记录重新计时，以及右键一键忽略噪音域名或进程。
+### 实时流量审计、已拦截记录与直连泄露告警
+聚合终端、IDE 与浏览器对 AI 服务的全部请求，支持按服务与路径（`全部` / `代理` / `直连` / `已拦截`）筛选、明细与汇总视图切换、重新计时以及右键忽略域名或进程。
 
 <p align="center">
-  <img src="docs/images/live-flows.png" alt="FlowTap 实时流量审计界面" width="100%" />
+  <img src="docs/images/live-flows.png" alt="FlowTap 实时流量审计与拦截记录界面" width="100%" />
 </p>
 
 ### 可折叠服务名单与噪音隔离
-按 AI 服务维度统一管理监听与防护目标，支持折叠展开、在线热更新官方名单，并独立维护「忽略域名」与「忽略进程」（支持 `*` 通配，默认屏蔽 Android 模拟器等常见后台进程）。
+按服务统一管理监听与防护域名，内置并支持一键在线更新 [`rulesets/ai-domains.json`](rulesets/ai-domains.json)；护栏自动拦截 `*.googleapis.com` 等高危宽泛通配，独立维护「忽略域名」与「忽略进程」（支持 `*` 通配）。
 
 <p align="center">
-  <img src="docs/images/rules-config.png" alt="FlowTap 监听目标与规则集管理界面" width="100%" />
+  <img src="docs/images/rules-config.png" alt="FlowTap 受保护服务与规则集管理界面" width="100%" />
 </p>
 
 ---
 
-## 工作原理与推荐用法
+## 架构原理与 Clash 配合方式
 
 <p align="center">
-  <img src="docs/images/architecture.svg" alt="FlowTap 架构与三路分流图" width="100%" />
+  <img src="docs/images/architecture.svg" alt="FlowTap AI 防封号与分流监控架构图" width="100%" />
 </p>
 
-### 常见网络环境推荐组合
+### 与 Clash 的三种搭配方式
 
-| 当前网络环境 | 上方「AI 出口」 | 下方「其余流量」 | 本地代理客户端（如 Clash） |
-|---|---|---|---|
-| **已开启全局 VPN** | `127.0.0.1:17890`（独立专线） | **`直连`** | 后台运行即可（关闭系统代理与 TUN） |
-| **无 VPN，纯本地代理上网** | `127.0.0.1:17890`（独立专线） | **`备用代理` → `127.0.0.1:7897`** | 切回 **规则模式**（关闭系统代理与 TUN） |
-| **关闭 FlowTap / 停用防护** | 自动停用 | 自动恢复系统 PAC 与 `~/.zshrc` | 100% 恢复电脑原有网络状态 |
-
-> **为什么推荐配置 `17890` 独立专线？**
-> 在 Clash / Mihomo 配置文件的 `listeners` 中绑定一个专属本地监听口直连指定节点后，即使平时把主界面切回「规则模式」或切换其他地区节点，AI 流量也始终锁死在目标节点：
->
-> ```yaml
-> listeners:
->   - name: flowtap-proxy
->     type: mixed
->     port: 17890
->     listen: 127.0.0.1
->     proxy: 你的目标节点名
-> ```
-
-不确定当前该怎么配？直接点击 **「代理防护」** 顶部提示条的 **「一键按推荐配置」**，或交给下方 CLI 自动体检即可。
+| 你的 Clash 使用习惯 | FlowTap 扮演的角色 | 体验特点 |
+|---|---|---|
+| **Clash 只开「系统代理」**（不开 Clash TUN） | Clash 管日常上网 + FlowTap 开启 **Clash 联动** 与 **透明接管（AI 专属轻 TUN）** | 兼顾日常满速与全量 AI 工具接管，彻底解决“开 Clash TUN 拖慢日常、不开 TUN 部分 CLI 用不了”的两难 |
+| **Clash 开「TUN 模式」** | FlowTap 自动退让 TUN（零双 TUN 冲突），退居 Clash 身后通过 `flowtap-ai` 规则充当 **AI 硬熔断安检门** | 照常使用 Clash TUN 与日常切节点，AI 流量由 FlowTap 在背后死死锁住 |
+| **独立模式（无 Clash / 有全局 VPN）** | FlowTap 直接托管 macOS PAC + `~/.zshrc` + 可选 AI 轻 TUN，其余流量走 `直连` 或 `备用代理` | 开箱即用，关闭防护或退出自动还原系统网络 |
 
 ---
 
@@ -102,12 +91,12 @@ FlowTap 的做法很简单：**只管你选中的 AI 服务**——实时看清�
 
 ### 方式一：直接下载安装包（推荐 · Apple Silicon）
 
-每次推送到 `main` 分支都会由 GitHub Actions 自动测试、构建并替换最新的 Apple Silicon（M 芯片，`arm64`）安装包：
+每次推送到 `main` 分支都会由 GitHub Actions 自动测试、构建并替换最新的 Apple Silicon（`arm64`）安装包：
 
 - **最新版直链**：[FlowTap.dmg（Latest · Apple Silicon）](https://github.com/kuebyte/flowtap/releases/download/latest/FlowTap.dmg)
 - **全部版本与 SHA-256 校验**：[GitHub Releases](https://github.com/kuebyte/flowtap/releases)
 
-打开 `FlowTap.dmg` 将 `FlowTap.app` 拖入「应用程序（`/Applications`）」。由于应用采用本地自签名，首次打开若遇到 macOS Gatekeeper 提示「无法验证开发者」或「已损坏」，在终端执行一次以下命令即可正常启动：
+打开 `FlowTap.dmg` 将 `FlowTap.app` 拖入 `/Applications`。由于采用本地自签名，首次打开若遇到 macOS Gatekeeper 提示「无法验证开发者」，在终端执行一次：
 
 ```bash
 xattr -cr /Applications/FlowTap.app
@@ -115,7 +104,7 @@ xattr -cr /Applications/FlowTap.app
 
 ### 方式二：从源码构建与运行
 
-- **环境要求**：macOS 14.0 (Sonoma) 及以上、Go 1.24+、Swift 6（Xcode 16+ 或对应 Command Line Tools）
+- **环境要求**：macOS 14.0 (Sonoma) 及以上、Go 1.27+、Swift 6（Xcode 16+ 或对应 Command Line Tools）
 
 ```bash
 git clone https://github.com/kuebyte/flowtap.git
@@ -124,7 +113,7 @@ cd flowtap
 # （可选）下载免费离线 DB-IP Country Lite 数据库，用于离线出口归属地识别
 make geoip
 
-# 编译单一自包含 FlowTap.app（内置 Go 守护进程、国旗与 Skill 模板）并直接启动
+# 编译单一自包含 FlowTap.app（内置 Go 守护进程、国旗与 Skill 模板）并启动
 make run
 ```
 
@@ -132,38 +121,42 @@ make run
 
 ```bash
 make test   # 运行全部 Go 单元测试与竞态检测（go vet + go test -race）
-make app    # 仅重新编译 build/FlowTap.app（若守护进程已安装将自动热重载）
-make dmg    # 打包可分发的压缩镜像 build/FlowTap.dmg 并校验完整性
+make app    # 重新编译 build/FlowTap.app（若守护进程已安装将自动热重载）
+make dmg    # 打包可分发的 build/FlowTap.dmg 并校验完整性
 make clean  # 清理构建产物
 ```
 
-> **首次启动说明**：FlowTap 会引导完成一次轻量 root `LaunchDaemon` 安装（`/Library/LaunchDaemons/com.flowtap.daemon.plist`），用于只读 `pktap` 抓包与 macOS 系统 PAC 托管；安装完成后日常运行与热更新均无需重复输入密码。
+> **首次启动说明**：FlowTap 会引导完成一次轻量 root `LaunchDaemon` 安装（`/Library/LaunchDaemons/com.flowtap.daemon.plist`），用于只读 `pktap` 抓包、AI 专属轻 TUN 与系统 PAC 托管；安装完成后日常启动与更新均免密。
 
 ---
 
 ## CLI 与 AI 自动化配置
 
-FlowTap 复用了内置的单个 Go 二进制提供完整控制面（所有子命令均支持 `--json` 输出）。你可以在 App 的 **「代理防护 → 高级设置」** 点击 **「一键安装」**，自动安装：
+所有子命令均支持 `--json` 输出。在 App 的 **「总览 → 高级」** 中点击安装，即可部署：
 
-- `~/.local/bin/flowtap`（统一控制命令）
-- `~/.local/bin/flowtap-lock`（高敏命令内核沙盒硬锁，使用 `flowtap-lock claude` 阻断直连与本地 DNS）
+- `~/.local/bin/flowtap`（统一控制 CLI）
+- `~/.local/bin/flowtap-lock`（内核沙盒硬锁启动器，`flowtap-lock claude` 阻断直连与本地 DNS）
 - `~/.agents/skills/flowtap/SKILL.md`（面向 Claude Code / Codex / Antigravity 等编程 Agent 的标准 Skill）
 
 ```bash
-# 1. 体检代理端口、VPN/TUN、PAC、~/.zshrc 与泄露风险，并给出推荐命令
+# 1. 检测本机 Clash Verge 并一键联动指定节点（自动热重载，无需手动刷新 Clash）
+flowtap clash inspect --json
+flowtap clash link --node "US-West-01"
+
+# 2. 体检当前出口 IP 类型、0-100 风险分、原生度与 Claude/OpenAI/Gemini 风控状态
+flowtap ip-check
+flowtap ip-check --force --json
+
+# 3. 并发自检普通外网与 AI 防护出口连通性
+flowtap self-check --json
+
+# 4. 环境体检与一键配置（支持 --ip 锁精确 IP、--ai-tun 开关轻 TUN）
 flowtap doctor --json
-
-# 2. 预览按推荐方案执行的变更差异（不写入配置）
 flowtap setup --preset auto --dry-run
-
-# 3. 幂等应用推荐配置并实时校验出口 IP
 flowtap setup --preset auto
 
-# 4. 在线热更新 AI 域名名单 / 添加忽略进程
+# 5. 在线热更新 AI 域名名单 / 一键回滚到上一次配置备份（config.yaml.bak）
 flowtap ruleset update
-flowtap ignore-process add "qemu-system-*"
-
-# 5. 任意配置改偏时一键回滚到自动备份（config.yaml.bak）
 flowtap rollback
 ```
 
@@ -173,24 +166,24 @@ flowtap rollback
 
 ```text
 flowtap/
-├── app/                     # SwiftUI 6 + AppKit 原生 macOS 客户端与状态栏菜单
-├── core/                    # Go 1.24 核心守护进程（flowtapd）
+├── app/                     # SwiftUI 6 + AppKit 原生 macOS 客户端与状态栏弹窗
+├── core/                    # Go 1.27 核心守护进程（flowtapd）
 │   ├── cmd/flowtapd/        # 守护进程、flowtap 控制 CLI 与 flowtap-lock 入口
-│   └── internal/            # pktap 抓包、DNS/SNI 解析、代理网关、PAC、规则集与控制面
+│   └── internal/            # pktap 抓包、Clash 联动、AI 轻 TUN、出口锁网关、IP 体检、规则集与控制面
 ├── rulesets/                # 独立维护的官方 AI 域名规则集与护栏（ai-domains.json）
 ├── skills/flowtap/          # 内置 AI Agent Skill 模板（SKILL.md）
 ├── configs/                 # 配置文件示例（config.example.yaml）
 ├── scripts/                 # 单 App 打包与 DMG 构建脚本
-└── docs/images/             # README 配图与架构图
+└── docs/images/             # README 脱敏配图与架构图
 ```
 
 ---
 
 ## 隐私与安全
 
-- **完全本地运行**：所有抓包审计、GeoIP 查询与代理转发均在本机完成，不收集也不上传任何访问日志或个人配置；
-- **配置护栏与可回滚**：所有写入均通过本地 Unix Socket IPC 校验并自动保留 `config.yaml.bak`，支持 `flowtap rollback` 一键恢复；
-- **无残留退出**：关闭代理防护总开关或退出 FlowTap 时，自动清理托管的系统 PAC 配置，恢复电脑原有网络设置。
+- **本地优先运行**：抓包审计、离线 GeoIP 与代理转发均在本地完成，不上传任何访问日志或个人配置；仅在校验出口与按需 IP 体检时向外部接口发轻量请求（按 IP 缓存 6 小时）；
+- **克制的 Clash 联动**：仅在 `Script.js` 中维护带 `// >>> FlowTap >>>` 标记的 AI 分流块并自动备份，支持一键撤销，绝不越界修改 Clash 的全局 TUN 栈或 DNS 配置；
+- **安全护栏与无残留退出**：每次配置写入自动备份 `config.yaml.bak` 支持 `flowtap rollback`；退出 FlowTap 默认自动清理托管的 PAC 与 `/etc/resolver` 路由（亦可按需开启「退出后保持阻断」）。
 
 ---
 

@@ -11,33 +11,48 @@ import (
 	"sync"
 
 	"github.com/kouxh/flowtap/core/internal/audit"
+	"github.com/kouxh/flowtap/core/internal/clash"
 	"github.com/kouxh/flowtap/core/internal/config"
 	"github.com/kouxh/flowtap/core/internal/guard"
 	"github.com/kouxh/flowtap/core/internal/probe"
 )
 
+// SelfCheckResult 描述接管网络后的双连通性自检结果（普通外网 + AI 出口）。
+type SelfCheckResult struct {
+	GeneralOK    bool   `json:"generalOk"`
+	GeneralError string `json:"generalError,omitempty"`
+	AIOK         bool   `json:"aiOk"`
+	AIExitIP     string `json:"aiExitIp,omitempty"`
+	AICountry    string `json:"aiCountry,omitempty"`
+	AIError      string `json:"aiError,omitempty"`
+}
+
 type StatusPayload struct {
-	Monitoring     bool           `json:"monitoring"`
-	GeoIPReady     bool           `json:"geoipReady"`
-	CaptureError   string         `json:"captureError,omitempty"`
-	RulesetVersion string         `json:"rulesetVersion,omitempty"`
-	RulesetURL     string         `json:"rulesetUrl,omitempty"`
-	Probe          probe.Snapshot `json:"probe"`
-	Guard          guard.Status   `json:"guard"`
+	Monitoring     bool                   `json:"monitoring"`
+	GeoIPReady     bool                   `json:"geoipReady"`
+	CaptureError   string                 `json:"captureError,omitempty"`
+	RulesetVersion string                 `json:"rulesetVersion,omitempty"`
+	RulesetURL     string                 `json:"rulesetUrl,omitempty"`
+	Probe          probe.Snapshot         `json:"probe"`
+	Guard          guard.Status           `json:"guard"`
+	IPQuality      *probe.IPQualityReport `json:"ipQuality,omitempty"`
 }
 
 type EventMessage struct {
-	Type             string              `json:"type"`
-	ID               string              `json:"id,omitempty"`
-	OK               *bool               `json:"ok,omitempty"`
-	Message          string              `json:"message,omitempty"`
-	Error            string              `json:"error,omitempty"`
-	Status           *StatusPayload      `json:"status,omitempty"`
-	Flow             *audit.FlowRecord   `json:"flow,omitempty"`
-	Flows            []audit.FlowRecord  `json:"flows,omitempty"`
-	Providers        []config.AIProvider `json:"providers,omitempty"`
-	IgnoredDomains   []config.DomainRule `json:"ignoredDomains,omitempty"`
-	IgnoredProcesses []config.DomainRule `json:"ignoredProcesses,omitempty"`
+	Type             string                 `json:"type"`
+	ID               string                 `json:"id,omitempty"`
+	OK               *bool                  `json:"ok,omitempty"`
+	Message          string                 `json:"message,omitempty"`
+	Error            string                 `json:"error,omitempty"`
+	Status           *StatusPayload         `json:"status,omitempty"`
+	Flow             *audit.FlowRecord      `json:"flow,omitempty"`
+	Flows            []audit.FlowRecord     `json:"flows,omitempty"`
+	Providers        []config.AIProvider    `json:"providers,omitempty"`
+	IgnoredDomains   []config.DomainRule    `json:"ignoredDomains,omitempty"`
+	IgnoredProcesses []config.DomainRule    `json:"ignoredProcesses,omitempty"`
+	Clash            *clash.InspectResult   `json:"clash,omitempty"`
+	SelfCheck        *SelfCheckResult       `json:"selfCheck,omitempty"`
+	IPQuality        *probe.IPQualityReport `json:"ipQuality,omitempty"`
 }
 
 type ClientRequest struct {
@@ -49,6 +64,9 @@ type ClientRequest struct {
 	IgnoredProcesses []config.DomainRule `json:"ignoredProcesses,omitempty"`
 	Guard            *config.GuardConfig `json:"guard,omitempty"`
 	RulesetURL       string              `json:"rulesetUrl,omitempty"`
+	TargetNode       string              `json:"targetNode,omitempty"`
+	DedicatedPort    int                 `json:"dedicatedPort,omitempty"`
+	Force            bool                `json:"force,omitempty"`
 }
 
 type Handler interface {
@@ -62,6 +80,11 @@ type Handler interface {
 	ProbeGuard(ctx context.Context) StatusPayload
 	ClearFlows()
 	RequestRestart()
+	ClashInspect(ctx context.Context) clash.InspectResult
+	ClashApplyLink(ctx context.Context, targetNode string, dedicatedPort int) (string, clash.InspectResult, error)
+	ClashRemoveLink(ctx context.Context) (string, clash.InspectResult, error)
+	SelfCheck(ctx context.Context) SelfCheckResult
+	CheckIPQuality(ctx context.Context, force bool) probe.IPQualityReport
 }
 
 type clientSub struct {
@@ -314,12 +337,107 @@ func (s *Server) dispatchRequest(ctx context.Context, sub *clientSub, req Client
 		s.sendAck(sub, req.ID, true, "")
 		s.BroadcastSnapshot()
 
+	case "clash_inspect":
+		go func() {
+			res := s.handler.ClashInspect(ctx)
+			s.sendEvent(sub, EventMessage{
+				Type:  "ack",
+				ID:    req.ID,
+				OK:    boolPtr(true),
+				Clash: &res,
+			})
+		}()
+
+	case "clash_apply_link":
+		go func() {
+			msg, res, err := s.handler.ClashApplyLink(ctx, req.TargetNode, req.DedicatedPort)
+			if err != nil {
+				s.sendEvent(sub, EventMessage{
+					Type:  "ack",
+					ID:    req.ID,
+					OK:    boolPtr(false),
+					Error: err.Error(),
+					Clash: &res,
+				})
+				return
+			}
+			s.sendEvent(sub, EventMessage{
+				Type:    "ack",
+				ID:      req.ID,
+				OK:      boolPtr(true),
+				Message: msg,
+				Clash:   &res,
+			})
+			s.BroadcastSnapshot()
+		}()
+
+	case "clash_remove_link":
+		go func() {
+			msg, res, err := s.handler.ClashRemoveLink(ctx)
+			if err != nil {
+				s.sendEvent(sub, EventMessage{
+					Type:  "ack",
+					ID:    req.ID,
+					OK:    boolPtr(false),
+					Error: err.Error(),
+					Clash: &res,
+				})
+				return
+			}
+			s.sendEvent(sub, EventMessage{
+				Type:    "ack",
+				ID:      req.ID,
+				OK:      boolPtr(true),
+				Message: msg,
+				Clash:   &res,
+			})
+			s.BroadcastSnapshot()
+		}()
+
+	case "self_check":
+		go func() {
+			res := s.handler.SelfCheck(ctx)
+			s.sendEvent(sub, EventMessage{
+				Type:      "ack",
+				ID:        req.ID,
+				OK:        boolPtr(res.GeneralOK && res.AIOK),
+				SelfCheck: &res,
+			})
+		}()
+
+	case "ip_quality":
+		go func() {
+			rep := s.handler.CheckIPQuality(ctx, req.Force)
+			s.sendEvent(sub, EventMessage{
+				Type:      "ack",
+				ID:        req.ID,
+				OK:        boolPtr(rep.Error == ""),
+				Error:     rep.Error,
+				IPQuality: &rep,
+			})
+			st, _, _, _, _ := s.handler.Snapshot()
+			s.BroadcastStatus(st)
+		}()
+
 	case "restart":
 		s.sendAck(sub, req.ID, true, "")
 		go s.handler.RequestRestart()
 
 	default:
 		s.sendAck(sub, req.ID, false, "unknown method")
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func (s *Server) sendEvent(sub *clientSub, ev EventMessage) {
+	line, err := encodeLine(ev)
+	if err != nil {
+		return
+	}
+	select {
+	case sub.ch <- line:
+	default:
 	}
 }
 

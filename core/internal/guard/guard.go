@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,11 +29,22 @@ const (
 	StateTripped      = "tripped"
 
 	defaultHealthInterval    = 30 * time.Second
+	sysProxyInspectInterval  = 5 * time.Second
 	transientProbeRetryDelay = 5 * time.Second
+	strictQuickRetryDelay    = 1 * time.Second
 	maxTransientProbeFails   = 3
 	upstreamTCPCheckTimeout  = 300 * time.Millisecond
 	clientHandshakeWait      = 10 * time.Second
 )
+
+// BlockedEvent 描述一次由防封网关拦截的违规出口请求，供审计流与系统通知使用。
+type BlockedEvent struct {
+	ProviderID string
+	TargetHost string
+	TargetPort uint16
+	Reason     string
+	Exit       probe.ExitInfo
+}
 
 type routeAction int
 
@@ -44,28 +56,38 @@ const (
 
 // Status represents the live state of FlowTap's AI Provider Guard Gateway.
 type Status struct {
-	Enabled           bool                      `json:"enabled"`
-	Listening         bool                      `json:"listening"`
-	ListenAddr        string                    `json:"listenAddr"`
-	ListenError       string                    `json:"listenError,omitempty"`
-	UpstreamAddr      string                    `json:"upstreamAddr"`
-	FallbackProxy     string                    `json:"fallbackProxy,omitempty"`
-	AllowedCountries  []string                  `json:"allowedCountries"`
-	FailClosed        bool                      `json:"failClosed"`
-	OnlyAllowedHosts  bool                      `json:"onlyAllowedHosts"`
-	SystemProxy       bool                      `json:"systemProxy"`
-	SystemProxyActive bool                      `json:"systemProxyActive"`
-	SystemProxyError  string                    `json:"systemProxyError,omitempty"`
-	Healthy           bool                      `json:"healthy"`
-	State             string                    `json:"state"`
-	TrippedReason     string                    `json:"trippedReason,omitempty"`
-	UpstreamExit      probe.ExitInfo            `json:"upstreamExit"`
-	ProviderExits     map[string]probe.ExitInfo `json:"providerExits,omitempty"`
-	ForwardedCount    uint64                    `json:"forwardedCount"`
-	PassthroughCount  uint64                    `json:"passthroughCount"`
-	BlockedCount      uint64                    `json:"blockedCount"`
-	LastBlockedTarget string                    `json:"lastBlockedTarget,omitempty"`
-	LastBlockedReason string                    `json:"lastBlockedReason,omitempty"`
+	Enabled             bool                      `json:"enabled"`
+	Listening           bool                      `json:"listening"`
+	ListenAddr          string                    `json:"listenAddr"`
+	ListenError         string                    `json:"listenError,omitempty"`
+	UpstreamAddr        string                    `json:"upstreamAddr"`
+	FallbackProxy       string                    `json:"fallbackProxy,omitempty"`
+	AllowedCountries    []string                  `json:"allowedCountries"`
+	AllowedIPs          []string                  `json:"allowedIps,omitempty"`
+	FailClosed          bool                      `json:"failClosed"`
+	StrictFailClosed    bool                      `json:"strictFailClosed"`
+	KeepBlockingOnQuit  bool                      `json:"keepBlockingOnQuit,omitempty"`
+	OnlyAllowedHosts    bool                      `json:"onlyAllowedHosts"`
+	SystemProxy         bool                      `json:"systemProxy"`
+	SystemProxyActive   bool                      `json:"systemProxyActive"`
+	SystemProxyError    string                    `json:"systemProxyError,omitempty"`
+	SystemProxyConflict string                    `json:"systemProxyConflict,omitempty"`
+	IntegrationMode     string                    `json:"integrationMode,omitempty"`
+	AITunEnabled        bool                      `json:"aiTunEnabled,omitempty"`
+	AITunActive         bool                      `json:"aiTunActive,omitempty"`
+	AITunError          string                    `json:"aiTunError,omitempty"`
+	ClashTargetNode     string                    `json:"clashTargetNode,omitempty"`
+	ClashLinked         bool                      `json:"clashLinked,omitempty"`
+	Healthy             bool                      `json:"healthy"`
+	State               string                    `json:"state"`
+	TrippedReason       string                    `json:"trippedReason,omitempty"`
+	UpstreamExit        probe.ExitInfo            `json:"upstreamExit"`
+	ProviderExits       map[string]probe.ExitInfo `json:"providerExits,omitempty"`
+	ForwardedCount      uint64                    `json:"forwardedCount"`
+	PassthroughCount    uint64                    `json:"passthroughCount"`
+	BlockedCount        uint64                    `json:"blockedCount"`
+	LastBlockedTarget   string                    `json:"lastBlockedTarget,omitempty"`
+	LastBlockedReason   string                    `json:"lastBlockedReason,omitempty"`
 }
 
 // Gateway runs a mixed HTTP CONNECT + SOCKS5h proxy on 127.0.0.1:<ListenPort>.
@@ -78,6 +100,7 @@ type Gateway struct {
 	cfg            config.GuardConfig
 	rulesEngine    *rules.Engine
 	onStatusChange func(Status)
+	onBlocked      func(BlockedEvent)
 
 	bgCtx      context.Context
 	ln         net.Listener
@@ -85,9 +108,13 @@ type Gateway struct {
 	listenPort int
 	listenErr  string
 
-	systemProxyActive bool
-	systemProxyErr    string
-	pacVersion        uint64
+	systemProxyActive   bool
+	systemProxyErr      string
+	systemProxyConflict string
+	pacVersion          uint64
+	aiTunActive         bool
+	aiTunErr            string
+	clashLinked         bool
 
 	probedUpstreams   map[string]bool
 	exitByUpstream    map[string]probe.ExitInfo
@@ -100,25 +127,49 @@ type Gateway struct {
 	lastBlockedReason string
 
 	// Hooks (offline GeoIP fallback & test seams).
-	countryLookupFn func(ip string) string
-	probeFn         func(ctx context.Context, upstream string) probe.ExitInfo
-	tcpReachableFn  func(upstream string) bool
-	sysProxyFn      func(enabled bool, listenPort int, pacURL string) (bool, error)
+	countryLookupFn   func(ip string) string
+	probeFn           func(ctx context.Context, upstream string) probe.ExitInfo
+	tcpReachableFn    func(upstream string) bool
+	sysProxyFn        func(enabled bool, listenPort int, pacURL string) (bool, error)
+	sysProxyInspectFn func(listenPort int) SystemProxyInspection
 }
 
 func NewGateway(cfg config.GuardConfig, rulesEngine *rules.Engine, onStatusChange func(Status)) *Gateway {
 	config.NormalizeGuardConfig(&cfg)
 	return &Gateway{
-		cfg:              cfg,
-		rulesEngine:      rulesEngine,
-		onStatusChange:   onStatusChange,
-		probedUpstreams:  make(map[string]bool),
-		exitByUpstream:   make(map[string]probe.ExitInfo),
-		consecutiveFails: make(map[string]int),
-		retryScheduled:   make(map[string]bool),
-		probeFn:          probe.ProbeProxyExit,
-		tcpReachableFn:   isUpstreamTCPReachable,
-		sysProxyFn:       applyMacSystemProxy,
+		cfg:               cfg,
+		rulesEngine:       rulesEngine,
+		onStatusChange:    onStatusChange,
+		probedUpstreams:   make(map[string]bool),
+		exitByUpstream:    make(map[string]probe.ExitInfo),
+		consecutiveFails:  make(map[string]int),
+		retryScheduled:    make(map[string]bool),
+		probeFn:           probe.ProbeProxyExit,
+		tcpReachableFn:    isUpstreamTCPReachable,
+		sysProxyFn:        applyMacSystemProxy,
+		sysProxyInspectFn: InspectMacSystemProxy,
+	}
+}
+
+// SetOnBlocked 注册拦截回调，每次网关熔断阻断请求时触发。
+func (g *Gateway) SetOnBlocked(fn func(BlockedEvent)) {
+	g.mu.Lock()
+	g.onBlocked = fn
+	g.mu.Unlock()
+}
+
+// SetRuntimeStatus 同步外部模块（AI-Only 轻 TUN 与 Clash 联动）的实时状态并广播。
+func (g *Gateway) SetRuntimeStatus(aiTunActive bool, aiTunErr string, clashLinked bool) {
+	g.mu.Lock()
+	changed := g.aiTunActive != aiTunActive || g.aiTunErr != aiTunErr || g.clashLinked != clashLinked
+	g.aiTunActive = aiTunActive
+	g.aiTunErr = aiTunErr
+	g.clashLinked = clashLinked
+	cb := g.onStatusChange
+	st := g.statusLocked()
+	g.mu.Unlock()
+	if changed && cb != nil {
+		cb(st)
 	}
 }
 
@@ -145,7 +196,9 @@ func (g *Gateway) Start(ctx context.Context) error {
 
 	go func() {
 		ticker := time.NewTicker(defaultHealthInterval)
+		sysTicker := time.NewTicker(sysProxyInspectInterval)
 		defer ticker.Stop()
+		defer sysTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
@@ -154,11 +207,47 @@ func (g *Gateway) Start(ctx context.Context) error {
 				if g.hasAnyUpstreamToProbe() {
 					g.ProbeUpstream(ctx)
 				}
+			case <-sysTicker.C:
+				g.RefreshSystemProxyStatus()
 			}
 		}
 	}()
 
 	return err
+}
+
+// RefreshSystemProxyStatus 巡检 macOS 活跃网卡真实的 PAC 与手动代理冲突状态，绝不伪报“已接管”。
+func (g *Gateway) RefreshSystemProxyStatus() {
+	g.mu.RLock()
+	wantInspect := g.cfg.Enabled && g.cfg.SystemProxy && g.ln != nil && g.listenPort > 0 && g.sysProxyFn != nil && g.sysProxyInspectFn != nil
+	port := g.listenPort
+	inspectFn := g.sysProxyInspectFn
+	g.mu.RUnlock()
+
+	if !wantInspect {
+		g.mu.Lock()
+		hadConflict := g.systemProxyConflict != ""
+		g.systemProxyConflict = ""
+		cb := g.onStatusChange
+		st := g.statusLocked()
+		g.mu.Unlock()
+		if hadConflict && cb != nil {
+			cb(st)
+		}
+		return
+	}
+
+	res := inspectFn(port)
+	g.mu.Lock()
+	changed := g.systemProxyActive != res.PACActive || g.systemProxyConflict != res.ConflictReason
+	g.systemProxyActive = res.PACActive
+	g.systemProxyConflict = res.ConflictReason
+	cb := g.onStatusChange
+	st := g.statusLocked()
+	g.mu.Unlock()
+	if changed && cb != nil {
+		cb(st)
+	}
 }
 
 func (g *Gateway) Close() {
@@ -328,15 +417,22 @@ func (g *Gateway) ApplyConfig(next config.GuardConfig) error {
 		}
 		var sysActive bool
 		var sysErrStr string
+		var sysConflict string
 		if wantSysProxy {
 			g.mu.Lock()
 			g.pacVersion++
 			pacURL := fmt.Sprintf("http://127.0.0.1:%d/proxy.pac?v=%d", curPort, g.pacVersion)
+			inspectFn := g.sysProxyInspectFn
 			g.mu.Unlock()
 			ok, err := sysProxyFn(true, curPort, pacURL)
 			sysActive = ok
 			if err != nil {
 				sysErrStr = err.Error()
+			} else if inspectFn != nil {
+				// 立即校验活跃网卡真实状态，第一时间发现 Clash 手动代理覆盖等冲突。
+				insp := inspectFn(curPort)
+				sysActive = insp.PACActive
+				sysConflict = insp.ConflictReason
 			}
 		} else if curPort > 0 {
 			// Ensure any legacy global proxy or stale PAC on curPort is cleanly cleared when turned off.
@@ -345,6 +441,7 @@ func (g *Gateway) ApplyConfig(next config.GuardConfig) error {
 		g.mu.Lock()
 		g.systemProxyActive = sysActive
 		g.systemProxyErr = sysErrStr
+		g.systemProxyConflict = sysConflict
 		g.mu.Unlock()
 	}
 
@@ -373,6 +470,7 @@ func (g *Gateway) ProbeUpstream(ctx context.Context) Status {
 
 	g.mu.RLock()
 	defUp := g.cfg.UpstreamAddr
+	strictMode := g.cfg.StrictFailClosed
 	probeFn := g.probeFn
 	tcpReachableFn := g.tcpReachableFn
 	countryLookupFn := g.countryLookupFn
@@ -419,6 +517,17 @@ func (g *Gateway) ProbeUpstream(ctx context.Context) Status {
 		go func(addr string) {
 			defer wg.Done()
 			info := probeFn(ctx, addr)
+			if (info.Error != "" || info.IP == "") && strictMode && ctx.Err() == nil {
+				// 严格模式下探测失败仅做一次 1 秒快速复探，复探仍失败立即熔断。
+				select {
+				case <-ctx.Done():
+				case <-time.After(strictQuickRetryDelay):
+					retryInfo := probeFn(ctx, addr)
+					if retryInfo.Error == "" && retryInfo.IP != "" {
+						info = retryInfo
+					}
+				}
+			}
 			if info.Error == "" && info.IP != "" && strings.TrimSpace(info.CountryCode) == "" && countryLookupFn != nil {
 				if cc := strings.TrimSpace(countryLookupFn(info.IP)); cc != "" {
 					info.CountryCode = strings.ToUpper(cc)
@@ -451,11 +560,10 @@ func (g *Gateway) ProbeUpstream(ctx context.Context) Status {
 
 		prev, hadPrev := g.exitByUpstream[addr]
 		prevGood := hadPrev && prev.Error == "" && prev.IP != ""
-		if prevGood && outcome.tcpAlive {
+		if !strictMode && prevGood && outcome.tcpAlive {
 			g.consecutiveFails[addr]++
 			if g.consecutiveFails[addr] < maxTransientProbeFails {
-				// Upstream proxy port is still alive and we have a previously verified exit.
-				// Keep forwarding smoothly instead of tripping on a single third-party IP-API timeout.
+				// 非严格模式下保留 3 次宽容，防止单次第三方 IP 查询超时误断。
 				if !g.retryScheduled[addr] {
 					g.retryScheduled[addr] = true
 					retryAddrs = append(retryAddrs, addr)
@@ -557,8 +665,11 @@ func (g *Gateway) ExitForProvider(providerID string) (probe.ExitInfo, bool) {
 }
 
 func (g *Gateway) statusLocked() Status {
-	allowed := make([]string, len(g.cfg.AllowedCountries))
-	copy(allowed, g.cfg.AllowedCountries)
+	allowed := slices.Clone(g.cfg.AllowedCountries)
+	if allowed == nil {
+		allowed = []string{}
+	}
+	allowedIPs := slices.Clone(g.cfg.AllowedIPs)
 
 	addr := g.listenAddr
 	if addr == "" {
@@ -590,28 +701,38 @@ func (g *Gateway) statusLocked() Status {
 	}
 
 	return Status{
-		Enabled:           g.cfg.Enabled,
-		Listening:         g.cfg.Enabled && g.ln != nil,
-		ListenAddr:        addr,
-		ListenError:       g.listenErr,
-		UpstreamAddr:      g.cfg.UpstreamAddr,
-		FallbackProxy:     g.cfg.FallbackProxy,
-		AllowedCountries:  allowed,
-		FailClosed:        g.cfg.FailClosed,
-		OnlyAllowedHosts:  g.cfg.OnlyAllowedHosts,
-		SystemProxy:       g.cfg.SystemProxy,
-		SystemProxyActive: g.systemProxyActive,
-		SystemProxyError:  g.systemProxyErr,
-		Healthy:           healthy,
-		State:             state,
-		TrippedReason:     reason,
-		UpstreamExit:      defExit,
-		ProviderExits:     provExits,
-		ForwardedCount:    g.forwardedCount,
-		PassthroughCount:  g.passthroughCount,
-		BlockedCount:      g.blockedCount,
-		LastBlockedTarget: g.lastBlockedTarget,
-		LastBlockedReason: g.lastBlockedReason,
+		Enabled:             g.cfg.Enabled,
+		Listening:           g.cfg.Enabled && g.ln != nil,
+		ListenAddr:          addr,
+		ListenError:         g.listenErr,
+		UpstreamAddr:        g.cfg.UpstreamAddr,
+		FallbackProxy:       g.cfg.FallbackProxy,
+		AllowedCountries:    allowed,
+		AllowedIPs:          allowedIPs,
+		FailClosed:          g.cfg.FailClosed,
+		StrictFailClosed:    g.cfg.StrictFailClosed,
+		KeepBlockingOnQuit:  g.cfg.KeepBlockingOnQuit,
+		OnlyAllowedHosts:    g.cfg.OnlyAllowedHosts,
+		SystemProxy:         g.cfg.SystemProxy,
+		SystemProxyActive:   g.systemProxyActive,
+		SystemProxyError:    g.systemProxyErr,
+		SystemProxyConflict: g.systemProxyConflict,
+		IntegrationMode:     g.cfg.IntegrationMode,
+		AITunEnabled:        g.cfg.AITunEnabled,
+		AITunActive:         g.aiTunActive,
+		AITunError:          g.aiTunErr,
+		ClashTargetNode:     g.cfg.ClashTargetNode,
+		ClashLinked:         g.clashLinked,
+		Healthy:             healthy,
+		State:               state,
+		TrippedReason:       reason,
+		UpstreamExit:        defExit,
+		ProviderExits:       provExits,
+		ForwardedCount:      g.forwardedCount,
+		PassthroughCount:    g.passthroughCount,
+		BlockedCount:        g.blockedCount,
+		LastBlockedTarget:   g.lastBlockedTarget,
+		LastBlockedReason:   g.lastBlockedReason,
 	}
 }
 
@@ -631,6 +752,10 @@ func evaluateState(cfg config.GuardConfig, upstreamAddr string, probedOnce bool,
 			msg = "上游出口探测失败"
 		}
 		return StateTripped, false, "上游代理不可达：" + msg
+	}
+	// 优先校验精确 IP 锁（比国家锁更严格，防止同国换 IP 触发风控）。
+	if len(cfg.AllowedIPs) > 0 && !slices.Contains(cfg.AllowedIPs, strings.TrimSpace(exit.IP)) {
+		return StateTripped, false, fmt.Sprintf("出口 IP 漂移：当前为 %s，仅允许 %s", exit.IP, strings.Join(cfg.AllowedIPs, "/"))
 	}
 	if len(cfg.AllowedCountries) > 0 && !countryAllowed(exit.CountryCode, cfg.AllowedCountries) {
 		actual := exit.CountryCode
@@ -678,11 +803,32 @@ func (g *Gateway) resolveRoute(targetHost string) (action routeAction, upstreamA
 	g.mu.RLock()
 	cfg := g.cfg
 	rulesEng := g.rulesEngine
+	clashLinked := g.clashLinked
 	g.mu.RUnlock()
 
 	if !cfg.Enabled {
-		// Silent Passthrough-Only mode: when Guard is turned off or FlowTap quits,
-		// forward straight to the OS default route so already-open processes never drop.
+		// 严格退出阻断模式开启时，暂停/关闭防护仍拦截受保护 AI 域名，宁可断网绝不漏流量。
+		if cfg.KeepBlockingOnQuit {
+			if rulesEng == nil {
+				return routeActionBlock, "", "防护已关闭，严格模式保持阻断 AI 流量"
+			}
+			if _, matched := rulesEng.MatchGuardProvider(targetHost); matched {
+				return routeActionBlock, "", "防护已关闭，严格模式保持阻断 AI 流量"
+			}
+		}
+		// Clash 联动模式下暂停防护时，受保护 AI 流量仍转发给专属上游口，避免无外网 Wi-Fi 断网。
+		if clashLinked && cfg.UpstreamAddr != "" {
+			if rulesEng != nil {
+				if prov, matched := rulesEng.MatchGuardProvider(targetHost); matched {
+					up := strings.TrimSpace(prov.UpstreamAddr)
+					if up == "" {
+						up = cfg.UpstreamAddr
+					}
+					return routeActionForward, up, ""
+				}
+			}
+		}
+		// 静默透传模式：关闭防护或退出 App 后，已有进程通过默认路由平稳退出，不报 connection refused。
 		return routeActionPassthrough, "", ""
 	}
 
@@ -717,10 +863,13 @@ func (g *Gateway) resolveRoute(targetHost string) (action routeAction, upstreamA
 
 		state, healthy, tripReason := evaluateState(cfg, effectiveUpstream, probedOnce, exit)
 		if !healthy {
-			// During initial startup probing, forward through the configured upstream proxy
-			// if its local port is reachable instead of dropping in-flight user requests.
-			if state == StateProbing && (tcpReachableFn == nil || tcpReachableFn(effectiveUpstream)) {
+			// 非严格模式下，首次启动探测期间若本地代理口可达则先放行；
+			// 严格模式（StrictFailClosed=true）下，未验证出合法出口 IP 前一律阻断首包。
+			if !cfg.StrictFailClosed && state == StateProbing && (tcpReachableFn == nil || tcpReachableFn(effectiveUpstream)) {
 				return routeActionForward, effectiveUpstream, ""
+			}
+			if state == StateProbing && cfg.StrictFailClosed {
+				tripReason = "正在校验出口 IP，严格模式已拦截首包"
 			}
 			if tripReason == "" {
 				tripReason = "熔断保护生效 (" + state + ")"
@@ -729,6 +878,36 @@ func (g *Gateway) resolveRoute(targetHost string) (action routeAction, upstreamA
 		}
 	}
 	return routeActionForward, effectiveUpstream, ""
+}
+
+// DialGuarded 供 AI-Only 轻 TUN 复用的统一出口拨号入口，执行与代理网关完全一致的锁区、IP 锁与熔断策略。
+func (g *Gateway) DialGuarded(ctx context.Context, targetHost string, targetPort uint16) (net.Conn, error) {
+	action, upstreamAddr, reason := g.resolveRoute(targetHost)
+	if action == routeActionBlock {
+		g.recordBlocked(targetHost, targetPort, reason)
+		return nil, fmt.Errorf("FlowTap 已拦截 %s：%s", targetHost, reason)
+	}
+	var (
+		upConn net.Conn
+		err    error
+	)
+	if action == routeActionPassthrough {
+		upConn, err = dialPassthroughTarget(ctx, upstreamAddr, targetHost, targetPort)
+	} else {
+		upConn, err = dialUpstreamTarget(ctx, upstreamAddr, targetHost, targetPort)
+	}
+	if err != nil {
+		if action == routeActionForward {
+			g.recordBlocked(targetHost, targetPort, err.Error())
+		}
+		return nil, err
+	}
+	if action == routeActionPassthrough {
+		g.recordPassthrough()
+	} else {
+		g.recordForwarded()
+	}
+	return upConn, nil
 }
 
 func isUpstreamTCPReachable(rawUpstream string) bool {
@@ -781,14 +960,44 @@ func (g *Gateway) recordPassthrough() {
 	g.mu.Unlock()
 }
 
-func (g *Gateway) recordBlocked(target, reason string) {
+func (g *Gateway) recordBlocked(target string, targetPort uint16, reason string) {
 	g.mu.Lock()
 	g.blockedCount++
 	g.lastBlockedTarget = target
 	g.lastBlockedReason = reason
 	cb := g.onStatusChange
+	blkCB := g.onBlocked
+	re := g.rulesEngine
+	defUp := g.cfg.UpstreamAddr
+	exitByUp := g.exitByUpstream
 	st := g.statusLocked()
+	var (
+		providerID string
+		exitInfo   probe.ExitInfo
+	)
+	upAddr := defUp
+	if re != nil {
+		if prov, ok := re.MatchProvider(target); ok {
+			providerID = prov.ID
+			if strings.TrimSpace(prov.UpstreamAddr) != "" {
+				upAddr = strings.TrimSpace(prov.UpstreamAddr)
+			}
+		}
+	}
+	if info, ok := exitByUp[upAddr]; ok {
+		exitInfo = info
+	}
 	g.mu.Unlock()
+
+	if blkCB != nil {
+		go blkCB(BlockedEvent{
+			ProviderID: providerID,
+			TargetHost: target,
+			TargetPort: targetPort,
+			Reason:     reason,
+			Exit:       exitInfo,
+		})
+	}
 	if cb != nil {
 		cb(st)
 	}
@@ -836,6 +1045,11 @@ func (g *Gateway) handleHTTP(clientConn net.Conn, br *bufio.Reader) {
 		g.servePAC(clientConn)
 		return
 	}
+	// 提供 Clash / Mihomo 动态规则集端点 http://127.0.0.1:<port>/clash-rules.yaml
+	if strings.EqualFold(req.Method, http.MethodGet) && isClashRulesRequest(req) {
+		g.serveClashRules(clientConn)
+		return
+	}
 
 	if strings.EqualFold(req.Method, http.MethodConnect) {
 		host, port, err := splitHostPortDefault(req.Host, 443)
@@ -845,7 +1059,7 @@ func (g *Gateway) handleHTTP(clientConn net.Conn, br *bufio.Reader) {
 		}
 		action, upstreamAddr, reason := g.resolveRoute(host)
 		if action == routeActionBlock {
-			g.recordBlocked(host, reason)
+			g.recordBlocked(host, port, reason)
 			writeHTTPError(clientConn, http.StatusServiceUnavailable, "FlowTap Guard Blocked", reason)
 			return
 		}
@@ -860,7 +1074,7 @@ func (g *Gateway) handleHTTP(clientConn net.Conn, br *bufio.Reader) {
 		cancel()
 		if err != nil {
 			if action == routeActionForward {
-				g.recordBlocked(host, err.Error())
+				g.recordBlocked(host, port, err.Error())
 				writeHTTPError(clientConn, http.StatusBadGateway, "FlowTap Guard Upstream Error", err.Error())
 			} else {
 				writeHTTPError(clientConn, http.StatusBadGateway, "FlowTap Passthrough Error", err.Error())
@@ -897,7 +1111,7 @@ func (g *Gateway) handleHTTP(clientConn net.Conn, br *bufio.Reader) {
 	}
 	action, upstreamAddr, reason := g.resolveRoute(host)
 	if action == routeActionBlock {
-		g.recordBlocked(host, reason)
+		g.recordBlocked(host, port, reason)
 		writeHTTPError(clientConn, http.StatusServiceUnavailable, "FlowTap Guard Blocked", reason)
 		return
 	}
@@ -949,7 +1163,7 @@ func (g *Gateway) handleHTTP(clientConn net.Conn, br *bufio.Reader) {
 
 	up, err := parseUpstream(upstreamAddr)
 	if err != nil {
-		g.recordBlocked(host, err.Error())
+		g.recordBlocked(host, port, err.Error())
 		writeHTTPError(clientConn, http.StatusBadGateway, "FlowTap Guard Upstream Error", err.Error())
 		return
 	}
@@ -957,7 +1171,7 @@ func (g *Gateway) handleHTTP(clientConn net.Conn, br *bufio.Reader) {
 	if up.scheme == "http" {
 		upConn, err := (&net.Dialer{Timeout: upstreamDialTimeout}).DialContext(ctx, "tcp", up.hostPort)
 		if err != nil {
-			g.recordBlocked(host, err.Error())
+			g.recordBlocked(host, port, err.Error())
 			writeHTTPError(clientConn, http.StatusBadGateway, "FlowTap Guard Upstream Error", err.Error())
 			return
 		}
@@ -981,7 +1195,7 @@ func (g *Gateway) handleHTTP(clientConn net.Conn, br *bufio.Reader) {
 
 	upConn, err := dialUpstreamTarget(ctx, upstreamAddr, host, port)
 	if err != nil {
-		g.recordBlocked(host, err.Error())
+		g.recordBlocked(host, port, err.Error())
 		writeHTTPError(clientConn, http.StatusBadGateway, "FlowTap Guard Upstream Error", err.Error())
 		return
 	}
@@ -1033,6 +1247,36 @@ func (g *Gateway) servePAC(conn net.Conn) {
 	body := BuildPACScript(port, providers, ignored, fallbackProxy)
 	resp := fmt.Sprintf(
 		"HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\nCache-Control: no-store, no-cache, must-revalidate\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		len(body),
+		body,
+	)
+	_, _ = io.WriteString(conn, resp)
+}
+
+func isClashRulesRequest(req *http.Request) bool {
+	if req.URL == nil || req.URL.Path != "/clash-rules.yaml" {
+		return false
+	}
+	if req.URL.Host == "" {
+		return true
+	}
+	h := strings.ToLower(req.URL.Hostname())
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+func (g *Gateway) serveClashRules(conn net.Conn) {
+	g.mu.RLock()
+	re := g.rulesEngine
+	g.mu.RUnlock()
+
+	var providers []config.AIProvider
+	var ignored []config.DomainRule
+	if re != nil {
+		providers, ignored = re.SnapshotProviders()
+	}
+	body := BuildClashRulesYAML(providers, ignored)
+	resp := fmt.Sprintf(
+		"HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nCache-Control: no-store, no-cache, must-revalidate\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
 		len(body),
 		body,
 	)
@@ -1099,7 +1343,7 @@ func (g *Gateway) handleSOCKS5(clientConn net.Conn, br *bufio.Reader) {
 
 	action, upstreamAddr, reason := g.resolveRoute(targetHost)
 	if action == routeActionBlock {
-		g.recordBlocked(targetHost, reason)
+		g.recordBlocked(targetHost, targetPort, reason)
 		_, _ = clientConn.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
@@ -1115,7 +1359,7 @@ func (g *Gateway) handleSOCKS5(clientConn net.Conn, br *bufio.Reader) {
 	cancel()
 	if err != nil {
 		if action == routeActionForward {
-			g.recordBlocked(targetHost, err.Error())
+			g.recordBlocked(targetHost, targetPort, err.Error())
 		}
 		_, _ = clientConn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return

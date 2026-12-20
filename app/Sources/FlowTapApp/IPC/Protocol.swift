@@ -6,12 +6,14 @@ enum RoutePathKind: String, Codable, Sendable {
     case proxy
     case tun
     case direct
+    case blocked
 
     var label: String {
         switch self {
         case .proxy: return "代理"
         case .tun: return "TUN"
         case .direct: return "直连"
+        case .blocked: return "已拦截"
         }
     }
 }
@@ -34,6 +36,47 @@ struct FlowRecord: Identifiable, Codable, Hashable, Sendable {
     let latencyMs: Int
     let pathKind: RoutePathKind
     let bytesTransferred: UInt64
+    let blockReason: String?
+
+    init(
+        id: String,
+        timestamp: Date,
+        appRuleID: String,
+        processName: String,
+        pid: Int32,
+        commandLine: String,
+        targetDomain: String,
+        targetIP: String,
+        targetPort: UInt16,
+        exitIP: String,
+        exitCountryCode: String,
+        exitCity: String,
+        exitASN: String,
+        exitNode: String,
+        latencyMs: Int,
+        pathKind: RoutePathKind,
+        bytesTransferred: UInt64,
+        blockReason: String? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.appRuleID = appRuleID
+        self.processName = processName
+        self.pid = pid
+        self.commandLine = commandLine
+        self.targetDomain = targetDomain
+        self.targetIP = targetIP
+        self.targetPort = targetPort
+        self.exitIP = exitIP
+        self.exitCountryCode = exitCountryCode
+        self.exitCity = exitCity
+        self.exitASN = exitASN
+        self.exitNode = exitNode
+        self.latencyMs = latencyMs
+        self.pathKind = pathKind
+        self.bytesTransferred = bytesTransferred
+        self.blockReason = blockReason
+    }
 
     var exitCountryName: String {
         CountryCatalog.chineseName(for: exitCountryCode)
@@ -185,9 +228,15 @@ struct GuardConfig: Codable, Equatable, Sendable {
     var upstreamAddr: String
     var fallbackProxy: String
     var allowedCountries: [String]
+    var allowedIps: [String]
     var failClosed: Bool
+    var strictFailClosed: Bool
+    var keepBlockingOnQuit: Bool
     var onlyAllowedHosts: Bool
     var systemProxy: Bool
+    var integrationMode: String
+    var aiTunEnabled: Bool
+    var clashTargetNode: String
 
     static let defaultValue = GuardConfig(
         enabled: false,
@@ -195,9 +244,15 @@ struct GuardConfig: Codable, Equatable, Sendable {
         upstreamAddr: "",
         fallbackProxy: "",
         allowedCountries: [],
+        allowedIps: [],
         failClosed: true,
+        strictFailClosed: true,
+        keepBlockingOnQuit: false,
         onlyAllowedHosts: false,
-        systemProxy: false
+        systemProxy: false,
+        integrationMode: "auto",
+        aiTunEnabled: false,
+        clashTargetNode: ""
     )
 }
 
@@ -209,11 +264,21 @@ struct GuardStatus: Codable, Equatable, Sendable {
     let upstreamAddr: String
     let fallbackProxy: String?
     let allowedCountries: [String]
+    let allowedIps: [String]?
     let failClosed: Bool
+    let strictFailClosed: Bool?
+    let keepBlockingOnQuit: Bool?
     let onlyAllowedHosts: Bool
     let systemProxy: Bool?
     let systemProxyActive: Bool?
     let systemProxyError: String?
+    let systemProxyConflict: String?
+    let integrationMode: String?
+    let aiTunEnabled: Bool?
+    let aiTunActive: Bool?
+    let aiTunError: String?
+    let clashTargetNode: String?
+    let clashLinked: Bool?
     let healthy: Bool
     let state: String
     let trippedReason: String?
@@ -233,6 +298,83 @@ struct GuardStatus: Codable, Equatable, Sendable {
         }
         return 18900
     }
+
+    var effectiveAllowedIPs: [String] {
+        allowedIps ?? []
+    }
+}
+
+struct ClashNodeInfo: Identifiable, Codable, Equatable, Hashable, Sendable {
+    var id: String { name }
+    let name: String
+    let type: String
+    let delayMs: Int
+    let alive: Bool
+}
+
+struct ClashInspectResult: Codable, Equatable, Sendable {
+    let installed: Bool
+    let clientName: String
+    let running: Bool
+    let controller: String?
+    let vergeDataDir: String?
+    let scriptPath: String?
+    let linked: Bool
+    let linkedNode: String?
+    let dedicatedPort: Int
+    let systemProxyOn: Bool
+    let tunModeOn: Bool
+    let currentMode: String?
+    let selectedNode: String?
+    let nodes: [ClashNodeInfo]
+    let genericScript: String
+}
+
+struct SelfCheckResult: Codable, Equatable, Sendable {
+    let generalOk: Bool
+    let generalError: String?
+    let aiOk: Bool
+    let aiExitIp: String?
+    let aiCountry: String?
+    let aiError: String?
+}
+
+struct ProviderRiskCheck: Identifiable, Codable, Equatable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let status: String      // ok | challenge | blocked | error
+    let summary: String
+    let detail: String?
+    let httpStatus: Int?
+    let latencyMs: Int?
+}
+
+struct IPQualityReport: Codable, Equatable, Sendable {
+    let ip: String
+    let proxyAddr: String?
+    let riskLevel: String   // low | medium | high | unknown
+    let riskScore: Int
+    let summaryBadge: String
+    let ipType: String
+    let ipTypeLabel: String
+    let rawType: String?
+    let countryCode: String?
+    let city: String?
+    let asn: String?
+    let org: String?
+    let isp: String?
+    let cloudflareLoc: String?
+    let cloudflareColo: String?
+    let isNative: Bool
+    let nativeLabel: String
+    let isHosting: Bool
+    let isProxy: Bool
+    let isMobile: Bool
+    let sources: [String]?
+    let providers: [ProviderRiskCheck]
+    let checkedAt: Date
+    let cached: Bool
+    let error: String?
 }
 
 struct DaemonStatusPayload: Codable, Equatable, Sendable {
@@ -243,9 +385,10 @@ struct DaemonStatusPayload: Codable, Equatable, Sendable {
     let rulesetUrl: String?
     let probe: ProbeSnapshot
     let guardStatus: GuardStatus?
+    let ipQuality: IPQualityReport?
 
     enum CodingKeys: String, CodingKey {
-        case monitoring, geoipReady, captureError, rulesetVersion, rulesetUrl, probe
+        case monitoring, geoipReady, captureError, rulesetVersion, rulesetUrl, probe, ipQuality
         case guardStatus = "guard"
     }
 }
@@ -259,9 +402,12 @@ struct IPCRequest: Codable, Sendable {
     var ignoredProcesses: [DomainRule]? = nil
     var guardConfig: GuardConfig? = nil
     var rulesetUrl: String? = nil
+    var targetNode: String? = nil
+    var dedicatedPort: Int? = nil
+    var force: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, method, enabled, providers, ignoredDomains, ignoredProcesses, rulesetUrl
+        case id, method, enabled, providers, ignoredDomains, ignoredProcesses, rulesetUrl, targetNode, dedicatedPort, force
         case guardConfig = "guard"
     }
 }
@@ -278,6 +424,9 @@ struct IPCEvent: Codable, Sendable {
     let providers: [AIProvider]?
     let ignoredDomains: [DomainRule]?
     let ignoredProcesses: [DomainRule]?
+    let clash: ClashInspectResult?
+    let selfCheck: SelfCheckResult?
+    let ipQuality: IPQualityReport?
 }
 
 enum IPCJSONCodec {

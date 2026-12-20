@@ -314,6 +314,9 @@ func TestGatewayPerProviderUpstreamAndSystemProxyLifecycle(t *testing.T) {
 		}
 		return enabled, nil
 	}
+	gw.sysProxyInspectFn = func(int) SystemProxyInspection {
+		return SystemProxyInspection{PACActive: true}
+	}
 
 	if err := gw.ApplyConfig(gw.cfg); err != nil {
 		t.Fatal(err)
@@ -781,4 +784,117 @@ func TestGatewayFallbackProxyPACAndRouting(t *testing.T) {
 		t.Fatalf("expected graceful direct fallback when daily proxy is offline, got %v", err)
 	}
 	_ = conn2.Close()
+}
+
+func TestStrictFailClosedExactIPLockAndClashRules(t *testing.T) {
+	var hits atomic.Int32
+	mockUp := startMockHTTPUpstream(t, &hits)
+	defer mockUp.Close()
+
+	re := rules.NewProviderEngine(config.DefaultProviders(), nil)
+	port := reserveFreePort(t)
+	gw := NewGateway(config.GuardConfig{
+		Enabled:          true,
+		ListenPort:       port,
+		UpstreamAddr:     strings.TrimPrefix(mockUp.URL, "http://"),
+		AllowedCountries: []string{"US"},
+		AllowedIPs:       []string{"198.51.100.42"},
+		FailClosed:       true,
+		StrictFailClosed: true,
+	}, re, nil)
+	gw.sysProxyFn = nil
+	gw.sysProxyInspectFn = nil
+	gw.tcpReachableFn = func(string) bool { return true }
+
+	blockedCh := make(chan BlockedEvent, 4)
+	gw.SetOnBlocked(func(ev BlockedEvent) {
+		blockedCh <- ev
+	})
+
+	var currentIP atomic.Value
+	currentIP.Store("198.51.100.42")
+	gw.probeFn = func(_ context.Context, _ string) probe.ExitInfo {
+		return probe.ExitInfo{
+			IP:          currentIP.Load().(string),
+			CountryCode: "US",
+			LatencyMs:   30,
+			ProbedAt:    time.Now(),
+		}
+	}
+	defer gw.Close()
+
+	// 未完成首次探测前，严格模式必须拦截首包。
+	if err := gw.ApplyConfig(gw.cfg); err != nil {
+		t.Fatalf("ApplyConfig failed: %v", err)
+	}
+	if _, err := gw.DialGuarded(t.Context(), "api.anthropic.com", 443); err == nil {
+		t.Fatalf("strict fail-closed 模式下首次探测未完成应拦截首包")
+	}
+	select {
+	case ev := <-blockedCh:
+		if ev.ProviderID != "claude" || ev.TargetHost != "api.anthropic.com" {
+			t.Fatalf("unexpected blocked event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected onBlocked callback to fire")
+	}
+
+	// 探测通过且精确 IP 命中后进入 ready。
+	st := gw.ProbeUpstream(t.Context())
+	if !st.Healthy || st.State != StateReady {
+		t.Fatalf("expected ready state when exact IP matches, got %+v", st)
+	}
+
+	// 哪怕国家仍为 US，但出口 IP 变动时，精确 IP 锁必须熔断。
+	currentIP.Store("203.0.113.99")
+	st2 := gw.ProbeUpstream(t.Context())
+	if st2.Healthy || st2.State != StateTripped || !strings.Contains(st2.TrippedReason, "出口 IP 漂移") {
+		t.Fatalf("expected tripped on exact IP drift, got %+v", st2)
+	}
+
+	// 验证 /clash-rules.yaml 端点正确输出规则并过滤忽略域名。
+	resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil}}).Get(fmt.Sprintf("http://127.0.0.1:%d/clash-rules.yaml", port))
+	if err != nil {
+		t.Fatalf("GET /clash-rules.yaml failed: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	body := string(raw)
+	if !strings.Contains(body, "DOMAIN-SUFFIX,anthropic.com") || !strings.Contains(body, "DOMAIN,generativelanguage.googleapis.com") {
+		t.Fatalf("unexpected clash rules yaml:\n%s", body)
+	}
+}
+
+func TestParseScutilProxyInspection(t *testing.T) {
+	cleanPAC := `<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigURLString : http://127.0.0.1:18900/proxy.pac?v=2
+  SOCKSEnable : 0
+}`
+	if res := parseScutilProxyInspection(cleanPAC, 18900); !res.PACActive || res.ConflictReason != "" {
+		t.Fatalf("expected clean PAC active, got %+v", res)
+	}
+
+	wipedByClash := `<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  ProxyAutoConfigEnable : 0
+  SOCKSEnable : 0
+}`
+	if res := parseScutilProxyInspection(wipedByClash, 18900); res.PACActive || res.ConflictReason == "" {
+		t.Fatalf("expected conflict when PAC wiped, got %+v", res)
+	}
+
+	overriddenByClash := `<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigURLString : http://127.0.0.1:18900/proxy.pac?v=2
+}`
+	if res := parseScutilProxyInspection(overriddenByClash, 18900); res.PACActive || !strings.Contains(res.ConflictReason, "127.0.0.1:7897") {
+		t.Fatalf("expected manual proxy override conflict, got %+v", res)
+	}
 }

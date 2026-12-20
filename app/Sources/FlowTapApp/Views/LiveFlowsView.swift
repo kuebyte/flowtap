@@ -34,7 +34,8 @@ struct LiveFlowsView: View {
                         items: [
                             (FlowPathFilter.all, "全部", nil),
                             (FlowPathFilter.proxy, "代理", nil),
-                            (FlowPathFilter.direct, "仅直连", palette.red)
+                            (FlowPathFilter.direct, "仅直连", palette.red),
+                            (FlowPathFilter.blocked, "已拦截", palette.blue)
                         ],
                         selection: $store.flowFilter,
                         palette: palette
@@ -313,13 +314,17 @@ struct LiveFlowsView: View {
                             case .proxy: return "经由代理"
                             case .tun: return "虚拟地址"
                             case .direct: return "目标"
+                            case .blocked: return "已拦截"
                             }
                         }()
 
-                        Text("\(endpointPrefix) \(item.targetEndpoint) · PID \(String(item.pid)) · \(item.commandLine)")
+                        let inspectorText = item.pathKind == .blocked
+                            ? "已拦截 \(item.targetDomain) · 原因：\(item.blockReason ?? item.commandLine)"
+                            : "\(endpointPrefix) \(item.targetEndpoint) · PID \(String(item.pid)) · \(item.commandLine)"
+                        Text(inspectorText)
                             .font(.system(size: 11.5, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundStyle(palette.mutedText)
+                            .foregroundStyle(item.pathKind == .blocked ? palette.red : palette.mutedText)
                             .lineLimit(1)
                             .truncationMode(.middle)
 
@@ -757,7 +762,8 @@ struct LiveFlowsView: View {
     @ViewBuilder
     private func flowRow(flow: FlowRecord, heroCC: String, isSelected: Bool) -> some View {
         let isDirect = (flow.pathKind == .direct)
-        let isSplit = !isDirect && (flow.exitCountryCode != heroCC)
+        let isBlocked = (flow.pathKind == .blocked)
+        let isSplit = !isDirect && !isBlocked && (flow.exitCountryCode != heroCC)
         let isHovered = (hoveredID == flow.id)
 
         HStack(spacing: 12) {
@@ -775,7 +781,7 @@ struct LiveFlowsView: View {
 
             Text(flow.processName)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(palette.primaryText)
+                .foregroundStyle(isBlocked ? palette.blue : palette.primaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(width: 124, alignment: .leading)
@@ -788,22 +794,26 @@ struct LiveFlowsView: View {
                 .frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 7) {
-                Flag43View(countryCode: flow.exitCountryCode, height: 13)
+                if !flow.exitCountryCode.isEmpty {
+                    Flag43View(countryCode: flow.exitCountryCode, height: 13)
+                }
                 Text(flow.exitIP)
-                    .font(.system(size: 12, weight: isDirect ? .semibold : .regular, design: .monospaced))
+                    .font(.system(size: 12, weight: (isDirect || isBlocked) ? .semibold : .regular, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(isDirect ? palette.red : (isSplit ? palette.amber : palette.primaryText))
+                    .foregroundStyle(isDirect ? palette.red : (isBlocked ? palette.blue : (isSplit ? palette.amber : palette.primaryText)))
                     .lineLimit(1)
-                Text(flow.exitCountryName)
-                    .font(.system(size: 12))
-                    .foregroundStyle(isDirect ? palette.red : palette.mutedText)
-                    .lineLimit(1)
+                if !flow.exitCountryName.isEmpty {
+                    Text(flow.exitCountryName)
+                        .font(.system(size: 12))
+                        .foregroundStyle(isDirect ? palette.red : palette.mutedText)
+                        .lineLimit(1)
+                }
             }
             .frame(width: 184, alignment: .leading)
 
             Text(flow.pathKind.label)
-                .font(.system(size: 12, weight: isDirect ? .medium : .regular))
-                .foregroundStyle(isDirect ? palette.red : palette.mutedText)
+                .font(.system(size: 12, weight: (isDirect || isBlocked) ? .medium : .regular))
+                .foregroundStyle(isDirect ? palette.red : (isBlocked ? palette.blue : palette.mutedText))
                 .frame(width: 44, alignment: .leading)
 
             Text(flow.formattedBytes)

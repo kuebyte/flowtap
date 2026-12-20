@@ -17,14 +17,13 @@ struct DashboardWindowView: View {
             // Left Native Sidebar (Top space reserves room for real macOS traffic lights!)
             VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 4) {
-                    sidebarItem(.exit)
-                    sidebarItem(.flows, trailing: "\(store.currentSummary.totalFlows)")
-                    sidebarItem(.rules, trailing: "\(store.totalRulesCount)")
                     sidebarItem(
-                        .proxy,
+                        .overview,
                         trailing: guardSidebarBadge.text,
                         dimmedTrailing: guardSidebarBadge.dimmed
                     )
+                    sidebarItem(.flows, trailing: "\(store.currentSummary.totalFlows)")
+                    sidebarItem(.rules, trailing: "\(store.totalRulesCount)")
                 }
                 .padding(.top, 46)
                 .padding(.horizontal, 12)
@@ -132,14 +131,12 @@ struct DashboardWindowView: View {
             // Main Content Stage
             Group {
                 switch store.activeTab {
-                case .exit:
-                    ExitOverviewView(store: store, palette: palette)
+                case .overview:
+                    OverviewGuardView(store: store, palette: palette)
                 case .flows:
                     LiveFlowsView(store: store, palette: palette)
                 case .rules:
                     RulesConfigView(store: store, palette: palette)
-                case .proxy:
-                    ProxyGuardView(store: store, palette: palette)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -153,6 +150,9 @@ struct DashboardWindowView: View {
     private var guardSidebarBadge: (text: String?, dimmed: Bool) {
         guard let g = store.guardStatus, g.enabled else {
             return ("关", true)
+        }
+        if let conflict = g.systemProxyConflict, !conflict.isEmpty {
+            return ("冲突", false)
         }
         switch g.state {
         case "ready":

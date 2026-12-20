@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,14 +46,20 @@ type AIProvider struct {
 }
 
 type GuardConfig struct {
-	Enabled          bool     `yaml:"enabled" json:"enabled"`
-	ListenPort       int      `yaml:"listen_port" json:"listenPort"`
-	UpstreamAddr     string   `yaml:"upstream_addr" json:"upstreamAddr"`
-	FallbackProxy    string   `yaml:"fallback_proxy,omitempty" json:"fallbackProxy,omitempty"`
-	AllowedCountries []string `yaml:"allowed_countries" json:"allowedCountries"`
-	FailClosed       bool     `yaml:"fail_closed" json:"failClosed"`
-	OnlyAllowedHosts bool     `yaml:"only_allowed_hosts" json:"onlyAllowedHosts"`
-	SystemProxy      bool     `yaml:"system_proxy" json:"systemProxy"`
+	Enabled            bool     `yaml:"enabled" json:"enabled"`
+	ListenPort         int      `yaml:"listen_port" json:"listenPort"`
+	UpstreamAddr       string   `yaml:"upstream_addr" json:"upstreamAddr"`
+	FallbackProxy      string   `yaml:"fallback_proxy,omitempty" json:"fallbackProxy,omitempty"`
+	AllowedCountries   []string `yaml:"allowed_countries" json:"allowedCountries"`
+	AllowedIPs         []string `yaml:"allowed_ips,omitempty" json:"allowedIps,omitempty"`
+	FailClosed         bool     `yaml:"fail_closed" json:"failClosed"`
+	StrictFailClosed   bool     `yaml:"strict_fail_closed" json:"strictFailClosed"`
+	OnlyAllowedHosts   bool     `yaml:"only_allowed_hosts" json:"onlyAllowedHosts"`
+	SystemProxy        bool     `yaml:"system_proxy" json:"systemProxy"`
+	IntegrationMode    string   `yaml:"integration_mode,omitempty" json:"integrationMode,omitempty"`
+	AITunEnabled       bool     `yaml:"ai_tun_enabled,omitempty" json:"aiTunEnabled,omitempty"`
+	ClashTargetNode    string   `yaml:"clash_target_node,omitempty" json:"clashTargetNode,omitempty"`
+	KeepBlockingOnQuit bool     `yaml:"keep_blocking_on_quit,omitempty" json:"keepBlockingOnQuit,omitempty"`
 }
 
 type Config struct {
@@ -166,13 +173,19 @@ func Default() Config {
 		InterfaceSpec:        defaultInterfaceSpec,
 		ProbeIntervalSeconds: defaultProbeIntervalSeconds,
 		Guard: GuardConfig{
-			Enabled:          false,
-			ListenPort:       DefaultGuardListenPort,
-			UpstreamAddr:     "",
-			AllowedCountries: []string{},
-			FailClosed:       true,
-			OnlyAllowedHosts: false,
-			SystemProxy:      false,
+			Enabled:            false,
+			ListenPort:         DefaultGuardListenPort,
+			UpstreamAddr:       "",
+			AllowedCountries:   []string{},
+			AllowedIPs:         []string{},
+			FailClosed:         true,
+			StrictFailClosed:   true,
+			OnlyAllowedHosts:   false,
+			SystemProxy:        false,
+			IntegrationMode:    "auto",
+			AITunEnabled:       false,
+			ClashTargetNode:    "",
+			KeepBlockingOnQuit: false,
 		},
 		RulesetURL:       DefaultRulesetURL,
 		Providers:        DefaultProviders(),
@@ -387,13 +400,22 @@ func NormalizeProviders(list []AIProvider) []AIProvider {
 	return out
 }
 
-// NormalizeGuardConfig sanitizes listen port, upstream string, and allowed country codes.
+// NormalizeGuardConfig 规范化监听端口、上游地址、允许国家、精确 IP 与接入模式。
 func NormalizeGuardConfig(g *GuardConfig) {
 	if g.ListenPort <= 0 || g.ListenPort > 65535 {
 		g.ListenPort = DefaultGuardListenPort
 	}
 	g.UpstreamAddr = strings.TrimSpace(g.UpstreamAddr)
 	g.FallbackProxy = strings.TrimSpace(g.FallbackProxy)
+	g.ClashTargetNode = strings.TrimSpace(g.ClashTargetNode)
+
+	switch strings.ToLower(strings.TrimSpace(g.IntegrationMode)) {
+	case "clash", "pac", "auto":
+		g.IntegrationMode = strings.ToLower(strings.TrimSpace(g.IntegrationMode))
+	default:
+		g.IntegrationMode = "auto"
+	}
+
 	seen := make(map[string]struct{}, len(g.AllowedCountries))
 	cleaned := make([]string, 0, len(g.AllowedCountries))
 	for _, raw := range g.AllowedCountries {
@@ -408,6 +430,23 @@ func NormalizeGuardConfig(g *GuardConfig) {
 		cleaned = append(cleaned, cc)
 	}
 	g.AllowedCountries = cleaned
+
+	seenIP := make(map[string]struct{}, len(g.AllowedIPs))
+	cleanedIPs := make([]string, 0, len(g.AllowedIPs))
+	for _, raw := range g.AllowedIPs {
+		s := strings.TrimSpace(raw)
+		addr, err := netip.ParseAddr(s)
+		if err != nil {
+			continue
+		}
+		norm := addr.Unmap().String()
+		if _, dup := seenIP[norm]; dup {
+			continue
+		}
+		seenIP[norm] = struct{}{}
+		cleanedIPs = append(cleanedIPs, norm)
+	}
+	g.AllowedIPs = cleanedIPs
 }
 
 func expandHome(p string) string {

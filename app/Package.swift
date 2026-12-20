@@ -16,7 +16,8 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
-                .linkedFramework("Network")
+                .linkedFramework("Network"),
+                .linkedFramework("UserNotifications")
             ]
         )
     ]

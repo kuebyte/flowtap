@@ -25,7 +25,11 @@ struct MenuBarPopoverView: View {
         let options = store.scopeOptions(palette: palette)
 
         VStack(spacing: 0) {
-                // Compact Clean Header
+                // Compact Clean Header（直接显示防封锁状态与一键总开关）
+                let g = store.guardStatus
+                let isGuardOn = g?.enabled == true
+                let isTripped = isGuardOn && g?.state == "tripped"
+                let hasConflict = isGuardOn && !(g?.systemProxyConflict?.isEmpty ?? true)
                 HStack {
                     HStack(spacing: 7) {
                         Text("FlowTap")
@@ -33,15 +37,21 @@ struct MenuBarPopoverView: View {
                             .foregroundStyle(palette.primaryText)
 
                         Circle()
-                            .fill(!store.daemonConnected ? palette.mutedText : (!store.isMonitoring ? palette.mutedText : (hasLeak ? palette.red : palette.green)))
+                            .fill(!store.daemonConnected ? palette.mutedText : (isTripped || hasLeak ? palette.red : (hasConflict ? palette.amber : (isGuardOn ? palette.green : palette.mutedText))))
                             .frame(width: 6, height: 6)
 
-                        Text(!store.daemonConnected ? "预览数据" : (!store.isMonitoring ? "已暂停" : (hasLeak ? "\(sum.directCount) 处直连" : "监听中")))
+                        Text(!store.daemonConnected ? "预览数据" : (isTripped ? "已熔断防漏" : (hasConflict ? "代理冲突" : (isGuardOn ? "防封已锁" : (hasLeak ? "\(sum.directCount) 处直连" : "仅监控")))))
                             .font(.system(size: 12))
-                            .foregroundStyle(!store.daemonConnected ? palette.mutedText : (!store.isMonitoring ? palette.mutedText : (hasLeak ? palette.red : palette.mutedText)))
+                            .foregroundStyle(!store.daemonConnected ? palette.mutedText : (isTripped || hasLeak ? palette.red : (hasConflict ? palette.amber : palette.mutedText)))
                     }
                     Spacer()
-                    FlowTapToggle(isOn: $store.isMonitoring, palette: palette)
+                    FlowTapToggle(
+                        isOn: Binding(
+                            get: { isGuardOn },
+                            set: { on in quickToggleGuard(on) }
+                        ),
+                        palette: palette
+                    )
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
@@ -143,21 +153,21 @@ struct MenuBarPopoverView: View {
                             .buttonStyle(.plain)
                         } else {
                             HStack(spacing: 4) {
-                                Text("出口一致性")
+                                Text("一致性")
                                     .foregroundStyle(palette.mutedText)
                                 Text("\(sum.consistencyPercent)%")
                                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                     .monospacedDigit()
                                     .foregroundStyle(palette.primaryText)
-                                Text("· 直连 0")
-                                    .foregroundStyle(palette.mutedText)
+                                Text("· 拦截 \(store.totalBlockedFlowCount)")
+                                    .foregroundStyle(store.totalBlockedFlowCount > 0 ? palette.blue : palette.mutedText)
                             }
                             .font(.system(size: 12))
                             Spacer(minLength: 4)
                             Button {
-                                onOpenWindow(.exit, nil)
+                                onOpenWindow(.overview, nil)
                             } label: {
-                                Text("详情 →")
+                                Text("总览 →")
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(palette.blue)
                             }
@@ -232,7 +242,7 @@ struct MenuBarPopoverView: View {
                 // Footer Actions
                 HStack {
                     Button {
-                        onOpenWindow(.exit, nil)
+                        onOpenWindow(.overview, nil)
                     } label: {
                         HStack(spacing: 5) {
                             Text("打开主窗口")
@@ -349,5 +359,33 @@ struct MenuBarPopoverView: View {
         .onHover { inside in
             hoveredFlowID = inside ? flow.id : (hoveredFlowID == flow.id ? nil : hoveredFlowID)
         }
+    }
+
+    private func quickToggleGuard(_ on: Bool) {
+        guard let g = store.guardStatus else {
+            onOpenWindow(.overview, nil)
+            return
+        }
+        if on && g.upstreamAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            onOpenWindow(.overview, nil)
+            return
+        }
+        let cfg = GuardConfig(
+            enabled: on,
+            listenPort: g.parsedPort,
+            upstreamAddr: g.upstreamAddr,
+            fallbackProxy: g.fallbackProxy ?? "",
+            allowedCountries: g.allowedCountries.isEmpty ? ["US"] : g.allowedCountries,
+            allowedIps: g.effectiveAllowedIPs,
+            failClosed: true,
+            strictFailClosed: g.strictFailClosed ?? true,
+            keepBlockingOnQuit: g.keepBlockingOnQuit ?? false,
+            onlyAllowedHosts: g.onlyAllowedHosts,
+            systemProxy: on ? (g.systemProxy ?? false) : false,
+            integrationMode: g.integrationMode ?? "auto",
+            aiTunEnabled: on ? (g.aiTunEnabled ?? false) : false,
+            clashTargetNode: g.clashTargetNode ?? ""
+        )
+        store.updateGuardConfig(cfg)
     }
 }

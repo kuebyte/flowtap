@@ -24,9 +24,10 @@ import (
 type RoutePathKind string
 
 const (
-	PathProxy  RoutePathKind = "proxy"
-	PathTUN    RoutePathKind = "tun"
-	PathDirect RoutePathKind = "direct"
+	PathProxy   RoutePathKind = "proxy"
+	PathTUN     RoutePathKind = "tun"
+	PathDirect  RoutePathKind = "direct"
+	PathBlocked RoutePathKind = "blocked"
 )
 
 // FlowRecord mirrors Swift FlowTapApp/IPC/Protocol.swift 1-to-1.
@@ -48,6 +49,7 @@ type FlowRecord struct {
 	LatencyMs        int           `json:"latencyMs"`
 	PathKind         RoutePathKind `json:"pathKind"`
 	BytesTransferred uint64        `json:"bytesTransferred"`
+	BlockReason      string        `json:"blockReason,omitempty"`
 }
 
 type connKey struct {
@@ -360,6 +362,96 @@ func (e *Engine) ClearFlows() {
 	e.aggToID = make(map[flowAggKey]string)
 	e.aggLastSeen = make(map[flowAggKey]time.Time)
 	e.mu.Unlock()
+}
+
+// RecordBlocked 将网关熔断拦截事件写入实时审计流，并在短窗口内聚合避免重试刷屏。
+func (e *Engine) RecordBlocked(providerID, targetDomain string, targetPort uint16, exitInfo probe.ExitInfo, reason string) {
+	now := time.Now()
+	dom := strings.TrimSpace(targetDomain)
+	if dom == "" {
+		return
+	}
+	if providerID == "" && e.rulesEngine != nil {
+		if p, ok := e.rulesEngine.MatchProvider(dom); ok {
+			providerID = p.ID
+		}
+	}
+
+	exitIP := strings.TrimSpace(exitInfo.IP)
+	if exitIP == "" {
+		exitIP = "已拦截"
+	}
+	exitCC := strings.ToUpper(strings.TrimSpace(exitInfo.CountryCode))
+	if exitCC == "" && exitInfo.IP != "" && e.geoDB != nil {
+		if addr, err := netip.ParseAddr(exitInfo.IP); err == nil {
+			exitCC = e.geoDB.Lookup(addr).CountryCode
+		}
+	}
+
+	aggKey := flowAggKey{
+		appRuleID: providerID,
+		pid:       0,
+		target:    dom,
+		dstPort:   targetPort,
+		pathKind:  PathBlocked,
+	}
+
+	var emitted FlowRecord
+	e.mu.Lock()
+	existingID, hasAgg := e.aggToID[aggKey]
+	lastSeen := e.aggLastSeen[aggKey]
+	if hasAgg && now.Sub(lastSeen) < 5*time.Second {
+		if rec, ok := e.flowByID[existingID]; ok {
+			rec.Timestamp = now
+			rec.BlockReason = reason
+			rec.ExitIP = exitIP
+			rec.ExitCountryCode = exitCC
+			e.aggLastSeen[aggKey] = now
+			e.promoteFlowLocked(existingID)
+			emitted = *rec
+			e.mu.Unlock()
+			if e.onFlow != nil {
+				e.onFlow(emitted)
+			}
+			return
+		}
+	}
+
+	id := fmt.Sprintf("blk-%d", e.nextID.Add(1))
+	rec := &FlowRecord{
+		ID:              id,
+		Timestamp:       now,
+		AppRuleID:       providerID,
+		ProcessName:     "FlowTap 拦截",
+		PID:             0,
+		CommandLine:     reason,
+		TargetDomain:    dom,
+		TargetIP:        dom,
+		TargetPort:      targetPort,
+		ExitIP:          exitIP,
+		ExitCountryCode: exitCC,
+		ExitCity:        exitInfo.City,
+		ExitASN:         exitInfo.ASN,
+		ExitNode:        "已拦截",
+		LatencyMs:       exitInfo.LatencyMs,
+		PathKind:        PathBlocked,
+		BlockReason:     reason,
+	}
+	e.flowByID[id] = rec
+	e.flowOrder = append([]string{id}, e.flowOrder...)
+	e.aggToID[aggKey] = id
+	e.aggLastSeen[aggKey] = now
+	if len(e.flowOrder) > e.maxFlows {
+		evictID := e.flowOrder[len(e.flowOrder)-1]
+		e.flowOrder = e.flowOrder[:len(e.flowOrder)-1]
+		delete(e.flowByID, evictID)
+	}
+	emitted = *rec
+	e.mu.Unlock()
+
+	if e.onFlow != nil {
+		e.onFlow(emitted)
+	}
 }
 
 func (e *Engine) SnapshotFlows() []FlowRecord {

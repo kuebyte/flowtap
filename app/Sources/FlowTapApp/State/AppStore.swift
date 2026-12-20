@@ -3,18 +3,16 @@ import AppKit
 import UniformTypeIdentifiers
 
 enum DashboardTab: String, CaseIterable, Identifiable {
-    case exit
+    case overview
     case flows
     case rules
-    case proxy
 
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .exit: return "出口 IP"
-        case .flows: return "实时流量"
-        case .rules: return "监听目标"
-        case .proxy: return "代理防护"
+        case .overview: return "总览"
+        case .flows: return "流量"
+        case .rules: return "服务"
         }
     }
 }
@@ -23,6 +21,7 @@ enum FlowPathFilter: String, CaseIterable, Identifiable {
     case all
     case proxy
     case direct
+    case blocked
 
     var id: String { rawValue }
     var title: String {
@@ -30,8 +29,22 @@ enum FlowPathFilter: String, CaseIterable, Identifiable {
         case .all: return "全部"
         case .proxy: return "代理"
         case .direct: return "仅直连"
+        case .blocked: return "已拦截"
         }
     }
+}
+
+/// 单个 AI 服务的防封安全档案汇总。
+struct ProviderSafetyCardSummary: Equatable {
+    let providerID: String
+    let totalFlows: Int
+    let blockedCount: Int
+    let directCount: Int
+    let uniqueExitCount: Int
+    let consistencyPercent: Int
+    let primaryCountryCode: String
+    let primaryCountryName: String
+    let primaryExitIP: String
 }
 
 enum FlowViewMode: String, CaseIterable, Identifiable {
@@ -138,6 +151,26 @@ final class AppStore {
     private var pendingGuardRequestID: String? = nil
     private var didHandleLaunchRestore: Bool = false
 
+    // Clash Verge 联动与 15 秒安全回滚状态
+    var clashInfo: ClashInspectResult? = nil
+    var isLoadingClash: Bool = false
+    var isApplyingClashAction: Bool = false
+    var clashActionToast: String? = nil
+    var clashActionIsError: Bool = false
+    var selfCheckResult: SelfCheckResult? = nil
+    var isRunningSelfCheck: Bool = false
+    var ipQuality: IPQualityReport? = nil
+    var isCheckingIPQuality: Bool = false
+    var rollbackCountdown: Int = 0
+    var rollbackReason: String = ""
+
+    private var pendingClashInspectID: String? = nil
+    private var pendingClashActionID: String? = nil
+    private var pendingSelfCheckID: String? = nil
+    private var pendingIPQualityID: String? = nil
+    private var pendingRollbackID: String? = nil
+    private var rollbackTimerTask: Task<Void, Never>? = nil
+
     // Standalone Ruleset Updater
     var isUpdatingRuleset: Bool = false
     var rulesetToast: String? = nil
@@ -148,10 +181,11 @@ final class AppStore {
         static let restoreGuardOnLaunch = "flowtap.guard.restoreOnLaunch"
         static let restoreSystemProxy = "flowtap.guard.restoreSystemProxy"
         static let restoreShellEnv = "flowtap.guard.restoreShellEnv"
+        static let restoreAITun = "flowtap.guard.restoreAITun"
     }
 
     // Navigation & Filtering
-    var activeTab: DashboardTab = .exit
+    var activeTab: DashboardTab = .overview
     var selectedScopeID: String = "all" {
         didSet { onMenuBarStateDidChange?() }
     }
@@ -221,23 +255,33 @@ final class AppStore {
     }
 
     func shutdown() {
+        rollbackTimerTask?.cancel()
         let defaults = UserDefaults.standard
         let currentGuard = liveStatus?.guardStatus
         let wasGuardEnabled = currentGuard?.enabled ?? false
         let wasSystemProxy = currentGuard?.systemProxy ?? false
+        let wasAITun = currentGuard?.aiTunEnabled ?? false
+        let keepBlocking = currentGuard?.keepBlockingOnQuit ?? false
         let wasShellEnv = GuardLauncher.isShellEnvEnabled
         let port = currentGuard?.parsedPort ?? 18900
 
-        // Remember active protection switches so reopening FlowTap.app restores them seamlessly,
-        // while quitting leaves macOS PAC and ~/.zshrc 100% clean (and 18900 enters silent passthrough).
+        // 若用户在高级设置中开启了“退出后保持阻断 AI 流量”，则保持后台防护运行不自动关闭。
+        if keepBlocking && wasGuardEnabled {
+            daemonClient.stop()
+            return
+        }
+
+        // 记住退出前的防护状态以便下次启动自动恢复，同时退出时 100% 还原系统 PAC、AI 轻 TUN 与 ~/.zshrc。
         if wasGuardEnabled || wasShellEnv {
             defaults.set(wasGuardEnabled, forKey: PersistKey.restoreGuardOnLaunch)
             defaults.set(wasSystemProxy, forKey: PersistKey.restoreSystemProxy)
             defaults.set(wasShellEnv, forKey: PersistKey.restoreShellEnv)
+            defaults.set(wasAITun, forKey: PersistKey.restoreAITun)
         } else {
             defaults.set(false, forKey: PersistKey.restoreGuardOnLaunch)
             defaults.set(false, forKey: PersistKey.restoreSystemProxy)
             defaults.set(false, forKey: PersistKey.restoreShellEnv)
+            defaults.set(false, forKey: PersistKey.restoreAITun)
         }
 
         if wasShellEnv {
@@ -251,9 +295,15 @@ final class AppStore {
                 upstreamAddr: g.upstreamAddr,
                 fallbackProxy: g.fallbackProxy ?? "",
                 allowedCountries: g.allowedCountries,
+                allowedIps: g.effectiveAllowedIPs,
                 failClosed: g.failClosed,
+                strictFailClosed: g.strictFailClosed ?? true,
+                keepBlockingOnQuit: false,
                 onlyAllowedHosts: g.onlyAllowedHosts,
-                systemProxy: false
+                systemProxy: false,
+                integrationMode: g.integrationMode ?? "auto",
+                aiTunEnabled: false,
+                clashTargetNode: g.clashTargetNode ?? ""
             )
             let req = IPCRequest(
                 id: "shutdown-" + UUID().uuidString,
@@ -312,6 +362,24 @@ final class AppStore {
             if selectedFlowID == nil {
                 selectedFlowID = flow.id
             }
+            // 触发 macOS 原生救命通知（拦截成功 / 监控态直连泄露预警）
+            let pName = providerName(for: flow.appRuleID)
+            if flow.pathKind == .blocked {
+                NotificationManager.shared.notifyBlocked(
+                    providerID: flow.appRuleID,
+                    providerName: pName,
+                    domain: flow.targetDomain,
+                    reason: flow.blockReason ?? flow.commandLine
+                )
+            } else if flow.pathKind == .direct {
+                NotificationManager.shared.notifyDirectLeak(
+                    providerID: flow.appRuleID,
+                    providerName: pName,
+                    processName: flow.processName,
+                    domain: flow.targetDomain,
+                    countryName: flow.exitCountryName
+                )
+            }
             onMenuBarStateDidChange?()
 
         case "ack":
@@ -321,6 +389,61 @@ final class AppStore {
                     guardErrorMessage = ev.error ?? "更新防护配置失败"
                 } else {
                     guardErrorMessage = nil
+                }
+            }
+            if let id = ev.id, id == pendingClashInspectID {
+                pendingClashInspectID = nil
+                isLoadingClash = false
+                if let info = ev.clash {
+                    clashInfo = info
+                }
+            }
+            if let id = ev.id, id == pendingClashActionID {
+                pendingClashActionID = nil
+                isApplyingClashAction = false
+                if let info = ev.clash {
+                    clashInfo = info
+                }
+                if ev.ok == false {
+                    clashActionIsError = true
+                    clashActionToast = ev.error ?? "操作失败"
+                } else {
+                    clashActionIsError = false
+                    let msg = ev.message ?? "已生效"
+                    clashActionToast = msg
+                    // 正常成功提示 2.5 秒后自动淡出，保持主屏干净
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(2500))
+                        if !self.clashActionIsError && self.clashActionToast == msg {
+                            self.clashActionToast = nil
+                        }
+                    }
+                }
+            }
+            if let id = ev.id, id == pendingSelfCheckID {
+                pendingSelfCheckID = nil
+                isRunningSelfCheck = false
+                if let sc = ev.selfCheck {
+                    selfCheckResult = sc
+                }
+            }
+            if let id = ev.id, id == pendingIPQualityID {
+                pendingIPQualityID = nil
+                isCheckingIPQuality = false
+                if let rep = ev.ipQuality {
+                    ipQuality = rep
+                }
+            }
+            if let id = ev.id, id == pendingRollbackID {
+                pendingRollbackID = nil
+                rollbackTimerTask?.cancel()
+                rollbackCountdown = 0
+                rollbackReason = ""
+                if ev.ok == false {
+                    guardErrorMessage = ev.error ?? "回滚失败"
+                } else {
+                    clashActionIsError = false
+                    clashActionToast = ev.message ?? "已自动回滚到上一次稳定网络配置"
                 }
             }
             if let id = ev.id, id == pendingRulesetRequestID {
@@ -346,6 +469,9 @@ final class AppStore {
 
     private func applyDaemonStatus(_ st: DaemonStatusPayload) {
         liveStatus = st
+        if let q = st.ipQuality {
+            ipQuality = q
+        }
         if !didHandleLaunchRestore {
             didHandleLaunchRestore = true
             let defaults = UserDefaults.standard
@@ -353,11 +479,13 @@ final class AppStore {
             let shouldRestoreGuard = defaults.bool(forKey: PersistKey.restoreGuardOnLaunch)
             let shouldRestoreSysProxy = defaults.bool(forKey: PersistKey.restoreSystemProxy)
             let shouldRestoreShell = defaults.bool(forKey: PersistKey.restoreShellEnv)
+            let shouldRestoreAITun = defaults.bool(forKey: PersistKey.restoreAITun)
 
             if shouldRestoreGuard || shouldRestoreShell {
                 defaults.set(false, forKey: PersistKey.restoreGuardOnLaunch)
                 defaults.set(false, forKey: PersistKey.restoreSystemProxy)
                 defaults.set(false, forKey: PersistKey.restoreShellEnv)
+                defaults.set(false, forKey: PersistKey.restoreAITun)
 
                 if shouldRestoreShell {
                     _ = GuardLauncher.setShellEnvEnabled(true, listenPort: port)
@@ -372,15 +500,22 @@ final class AppStore {
                         upstreamAddr: g.upstreamAddr,
                         fallbackProxy: g.fallbackProxy ?? "",
                         allowedCountries: g.allowedCountries,
+                        allowedIps: g.effectiveAllowedIPs,
                         failClosed: g.failClosed,
+                        strictFailClosed: g.strictFailClosed ?? true,
+                        keepBlockingOnQuit: g.keepBlockingOnQuit ?? false,
                         onlyAllowedHosts: g.onlyAllowedHosts,
-                        systemProxy: shouldRestoreSysProxy
+                        systemProxy: shouldRestoreSysProxy,
+                        integrationMode: g.integrationMode ?? "auto",
+                        aiTunEnabled: shouldRestoreAITun,
+                        clashTargetNode: g.clashTargetNode ?? ""
                     )
                     updateGuardConfig(onCfg)
                 }
             } else {
                 GuardLauncher.refreshShellEnvIfNeeded(listenPort: port)
             }
+            refreshClashInfo()
         }
         if let capErr = st.captureError, !capErr.isEmpty {
             daemonErrorMessage = capErr
@@ -699,15 +834,63 @@ final class AppStore {
         return flowsForScope(selectedScopeID).filter { f in
             switch flowFilter {
             case .all: break
-            case .proxy: if f.pathKind == .direct { return false }
+            case .proxy: if f.pathKind == .direct || f.pathKind == .blocked { return false }
             case .direct: if f.pathKind != .direct { return false }
+            case .blocked: if f.pathKind != .blocked { return false }
             }
             if !q.isEmpty {
-                let hay = "\(f.processName) \(f.targetDomain) \(f.exitIP) \(f.exitCountryName) \(f.targetIP) \(providerName(for: f.appRuleID))".lowercased()
+                let hay = "\(f.processName) \(f.targetDomain) \(f.exitIP) \(f.exitCountryName) \(f.targetIP) \(f.blockReason ?? "") \(providerName(for: f.appRuleID))".lowercased()
                 if !hay.contains(q) { return false }
             }
             return true
         }
+    }
+
+    var totalBlockedFlowCount: Int {
+        let liveBlocked = Int(guardStatus?.blockedCount ?? 0)
+        let recorded = activeFlows.filter { $0.pathKind == .blocked }.count
+        return max(liveBlocked, recorded)
+    }
+
+    /// 统计单个 AI 服务的出口一致性、直连与拦截次数，用于防封总览档案卡。
+    func providerSafetySummary(for providerID: String) -> ProviderSafetyCardSummary {
+        let scoped = flowsForScope(providerID)
+        let blocked = scoped.filter { $0.pathKind == .blocked }.count
+        let nonBlocked = scoped.filter { $0.pathKind != .blocked }
+        let direct = nonBlocked.filter { $0.pathKind == .direct }.count
+
+        guard !nonBlocked.isEmpty else {
+            return ProviderSafetyCardSummary(
+                providerID: providerID,
+                totalFlows: scoped.count,
+                blockedCount: blocked,
+                directCount: 0,
+                uniqueExitCount: 0,
+                consistencyPercent: 100,
+                primaryCountryCode: "",
+                primaryCountryName: "",
+                primaryExitIP: ""
+            )
+        }
+
+        let grouped = Dictionary(grouping: nonBlocked, by: { "\($0.exitIP)|\($0.pathKind == .direct ? "direct" : "proxy")" })
+        let sorted = grouped.values.sorted { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            return (lhs.first?.timestamp ?? .distantPast) > (rhs.first?.timestamp ?? .distantPast)
+        }
+        let primary = sorted.first!.first!
+        let pct = Int((Double(sorted.first!.count) / Double(nonBlocked.count) * 100.0).rounded())
+        return ProviderSafetyCardSummary(
+            providerID: providerID,
+            totalFlows: scoped.count,
+            blockedCount: blocked,
+            directCount: direct,
+            uniqueExitCount: grouped.count,
+            consistencyPercent: pct,
+            primaryCountryCode: primary.exitCountryCode,
+            primaryCountryName: primary.exitCountryName,
+            primaryExitIP: primary.exitIP
+        )
     }
 
     var groupedFlows: [FlowGroupSummary] {
@@ -781,7 +964,7 @@ final class AppStore {
                 let procs = Array(NSOrderedSet(array: sortedItems.map(\.processName))) as? [String] ?? []
                 subtitle = "\(providerStr) · \(procs.prefix(3).joined(separator: ", "))\(procs.count > 3 ? " 等 \(procs.count) 个进程" : "")"
                 drillSearch = nil
-                drillPathFilter = (kind == .direct) ? .direct : (kind == .proxy ? .proxy : nil)
+                drillPathFilter = (kind == .direct) ? .direct : (kind == .blocked ? .blocked : (kind == .proxy ? .proxy : nil))
             }
 
             // Build diagnostic sub-items for inline drill-down
@@ -921,6 +1104,104 @@ final class AppStore {
                 self.guardToast = nil
             }
         }
+    }
+
+    // MARK: - Clash Verge 一键联动与 15 秒断网自动回滚保护
+
+    func refreshClashInfo() {
+        guard daemonConnected else { return }
+        isLoadingClash = true
+        let reqID = "clash-inspect-" + UUID().uuidString
+        pendingClashInspectID = reqID
+        daemonClient.send(IPCRequest(id: reqID, method: "clash_inspect"))
+    }
+
+    func applyClashLink(targetNode: String, dedicatedPort: Int = 17890) {
+        guard daemonConnected else {
+            clashActionIsError = true
+            clashActionToast = "请先启动后台引擎 flowtapd"
+            return
+        }
+        isApplyingClashAction = true
+        clashActionToast = nil
+        clashActionIsError = false
+        let reqID = "clash-link-" + UUID().uuidString
+        pendingClashActionID = reqID
+        daemonClient.send(IPCRequest(
+            id: reqID,
+            method: "clash_apply_link",
+            targetNode: targetNode,
+            dedicatedPort: dedicatedPort
+        ))
+    }
+
+    func removeClashLink() {
+        guard daemonConnected else { return }
+        isApplyingClashAction = true
+        clashActionToast = nil
+        clashActionIsError = false
+        let reqID = "clash-unlink-" + UUID().uuidString
+        pendingClashActionID = reqID
+        daemonClient.send(IPCRequest(id: reqID, method: "clash_remove_link"))
+    }
+
+    func runSelfCheck() {
+        guard daemonConnected else { return }
+        isRunningSelfCheck = true
+        selfCheckResult = nil
+        let reqID = "selfcheck-" + UUID().uuidString
+        pendingSelfCheckID = reqID
+        daemonClient.send(IPCRequest(id: reqID, method: "self_check"))
+    }
+
+    func checkIPQuality(force: Bool = false) {
+        guard daemonConnected else { return }
+        isCheckingIPQuality = true
+        let reqID = "ipq-" + UUID().uuidString
+        pendingIPQualityID = reqID
+        daemonClient.send(IPCRequest(id: reqID, method: "ip_quality", force: force))
+    }
+
+    /// 切换网络接管模式后启动 15 秒安全倒计时并自动双探针校验；超时未确认将自动回滚，防止断网失控。
+    func startSafeRollbackGuard(reason: String) {
+        rollbackTimerTask?.cancel()
+        rollbackReason = reason
+        rollbackCountdown = 15
+        runSelfCheck()
+
+        rollbackTimerTask = Task { [weak self] in
+            for remaining in stride(from: 14, through: 0, by: -1) {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                if remaining == 0 {
+                    // 若普通外网连通性已确认正常，停止倒计时并保留；若未确认或不通，自动回滚！
+                    if let sc = self.selfCheckResult, sc.generalOk && sc.aiOk {
+                        self.rollbackCountdown = 0
+                        self.rollbackReason = ""
+                    } else {
+                        self.rollbackNow()
+                    }
+                    return
+                }
+                self.rollbackCountdown = remaining
+            }
+        }
+    }
+
+    func confirmKeepNetworkChanges() {
+        rollbackTimerTask?.cancel()
+        rollbackCountdown = 0
+        rollbackReason = ""
+    }
+
+    func rollbackNow() {
+        rollbackTimerTask?.cancel()
+        rollbackCountdown = 0
+        rollbackReason = ""
+        guard daemonConnected else { return }
+        let reqID = "rollback-" + UUID().uuidString
+        pendingRollbackID = reqID
+        daemonClient.send(IPCRequest(id: reqID, method: "rollback"))
     }
 
     // MARK: - Actions

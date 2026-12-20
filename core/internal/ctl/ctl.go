@@ -94,6 +94,12 @@ func RunWithOptions(args []string, version string, opts Options) int {
 		err = cmdIgnore(client, opts, subArgs, false, jsonOut)
 	case "ignore-process":
 		err = cmdIgnore(client, opts, subArgs, true, jsonOut)
+	case "clash":
+		err = cmdClash(client, opts, subArgs, jsonOut)
+	case "self-check":
+		err = cmdSelfCheck(client, opts, jsonOut)
+	case "ip-check":
+		err = cmdIPCheck(client, opts, subArgs, jsonOut)
 	case "rollback":
 		err = cmdRollback(client, opts, jsonOut)
 	default:
@@ -258,7 +264,9 @@ func cmdSetup(client *Client, opts Options, args []string, jsonOut bool) error {
 	upstream := fs.String("upstream", "", "AI proxy upstream address")
 	fallback := fs.String("fallback", "", "non-AI fallback proxy address")
 	country := fs.String("country", "", "comma-separated ISO-2 allowed countries (or 'none' with --allow-unsafe)")
+	allowedIPs := fs.String("ip", "", "comma-separated exact allowed exit IPs (or 'none' to clear)")
 	failClosed := fs.Bool("fail-closed", true, "enforce fail-closed on upstream/country failure")
+	aiTun := fs.Bool("ai-tun", false, "enable AI-only selective TUN (198.19.0.0/16)")
 	systemProxy := fs.Bool("system-proxy", true, "enable macOS PAC system proxy")
 	shellEnv := fs.Bool("shell-env", true, "manage ~/.zshrc terminal proxy exports")
 	updateRuleset := fs.Bool("update-ruleset", true, "sync latest curated AI domain ruleset")
@@ -279,8 +287,12 @@ func cmdSetup(client *Client, opts Options, args []string, jsonOut bool) error {
 		FallbackSet:    setFlags["fallback"],
 		Countries:      []string{*country},
 		CountriesSet:   setFlags["country"],
+		AllowedIPs:     []string{*allowedIPs},
+		AllowedIPsSet:  setFlags["ip"],
 		FailClosed:     *failClosed,
 		FailClosedSet:  setFlags["fail-closed"],
+		AITun:          *aiTun,
+		AITunSet:       setFlags["ai-tun"],
 		SystemProxy:    *systemProxy,
 		SystemProxySet: setFlags["system-proxy"],
 		ShellEnv:       *shellEnv,
@@ -766,6 +778,140 @@ func cmdIgnore(client *Client, opts Options, args []string, isProcess bool, json
 	}
 }
 
+func cmdClash(client *Client, opts Options, args []string, jsonOut bool) error {
+	action := "inspect"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		rest = args[1:]
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	switch action {
+	case "inspect", "status":
+		ack, err := client.Call(ctx, ipc.ClientRequest{Method: "clash_inspect"})
+		if err != nil {
+			return err
+		}
+		if jsonOut {
+			writeJSON(opts.Stdout, map[string]any{"ok": true, "clash": ack.Clash})
+			return nil
+		}
+		if ack.Clash == nil {
+			fmt.Fprintln(opts.Stdout, "未检测到 Clash 信息")
+			return nil
+		}
+		c := ack.Clash
+		fmt.Fprintf(opts.Stdout, "Clash 状态：%s (installed=%v running=%v linked=%v node=%q)\n", c.ClientName, c.Installed, c.Running, c.Linked, c.LinkedNode)
+		if len(c.Nodes) > 0 {
+			fmt.Fprintf(opts.Stdout, "  可用节点：%d 个（当前选中：%s）\n", len(c.Nodes), c.SelectedNode)
+		}
+		return nil
+
+	case "link":
+		fs := flag.NewFlagSet("clash link", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		node := fs.String("node", "", "target Clash node name")
+		port := fs.Int("port", 17890, "dedicated listener port")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		targetNode := strings.TrimSpace(*node)
+		if targetNode == "" && fs.NArg() > 0 {
+			targetNode = strings.TrimSpace(fs.Arg(0))
+		}
+		ack, err := client.Call(ctx, ipc.ClientRequest{
+			Method:        "clash_apply_link",
+			TargetNode:    targetNode,
+			DedicatedPort: *port,
+		})
+		if err != nil {
+			return err
+		}
+		if jsonOut {
+			writeJSON(opts.Stdout, map[string]any{"ok": true, "message": ack.Message, "clash": ack.Clash})
+			return nil
+		}
+		fmt.Fprintln(opts.Stdout, ack.Message)
+		return nil
+
+	case "unlink":
+		ack, err := client.Call(ctx, ipc.ClientRequest{Method: "clash_remove_link"})
+		if err != nil {
+			return err
+		}
+		if jsonOut {
+			writeJSON(opts.Stdout, map[string]any{"ok": true, "message": ack.Message, "clash": ack.Clash})
+			return nil
+		}
+		fmt.Fprintln(opts.Stdout, ack.Message)
+		return nil
+
+	default:
+		return fmt.Errorf("未知 clash 子命令 %q（可选：inspect | link | unlink）", action)
+	}
+}
+
+func cmdSelfCheck(client *Client, opts Options, jsonOut bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	ack, err := client.Call(ctx, ipc.ClientRequest{Method: "self_check"})
+	if err != nil && ack.SelfCheck == nil {
+		return err
+	}
+	if jsonOut {
+		ok := ack.SelfCheck != nil && ack.SelfCheck.GeneralOK && ack.SelfCheck.AIOK
+		writeJSON(opts.Stdout, map[string]any{"ok": ok, "selfCheck": ack.SelfCheck})
+		return nil
+	}
+	if sc := ack.SelfCheck; sc != nil {
+		fmt.Fprintf(opts.Stdout, "连通性自检：普通外网=%v  AI 出口=%v (%s %s)\n", sc.GeneralOK, sc.AIOK, sc.AIExitIP, sc.AICountry)
+		if sc.GeneralError != "" {
+			fmt.Fprintf(opts.Stdout, "  普通外网错误：%s\n", sc.GeneralError)
+		}
+		if sc.AIError != "" {
+			fmt.Fprintf(opts.Stdout, "  AI 出口错误：%s\n", sc.AIError)
+		}
+	}
+	return nil
+}
+
+func cmdIPCheck(client *Client, opts Options, args []string, jsonOut bool) error {
+	fs := flag.NewFlagSet("ip-check", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	force := fs.Bool("force", false, "bypass local IP quality cache")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	ack, err := client.Call(ctx, ipc.ClientRequest{Method: "ip_quality", Force: *force})
+	if err != nil && ack.IPQuality == nil {
+		return err
+	}
+	if jsonOut {
+		ok := ack.IPQuality != nil && ack.IPQuality.Error == ""
+		writeJSON(opts.Stdout, map[string]any{"ok": ok, "ipQuality": ack.IPQuality})
+		return nil
+	}
+	if rep := ack.IPQuality; rep != nil {
+		scoreStr := "—"
+		if rep.RiskScore >= 0 {
+			scoreStr = fmt.Sprintf("%d/100", rep.RiskScore)
+		}
+		fmt.Fprintf(opts.Stdout, "出口 IP 体检：%s  [%s]  风险分：%s\n", rep.IP, rep.SummaryBadge, scoreStr)
+		fmt.Fprintf(opts.Stdout, "  类型：%s  原生度：%s  归属：%s %s\n", rep.IPTypeLabel, rep.NativeLabel, rep.ASN, rep.Org)
+		for _, p := range rep.Providers {
+			fmt.Fprintf(opts.Stdout, "  %-7s %-8s (%dms) %s\n", p.Name, p.Summary, p.LatencyMs, p.Detail)
+		}
+	}
+	return nil
+}
+
 func cmdRollback(client *Client, opts Options, jsonOut bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -838,11 +984,16 @@ func printHelp(w io.Writer) {
     --upstream <addr>            AI 代理上游（如 127.0.0.1:17890）
     --fallback <addr>            其余流量备用代理（仅 proxy-fallback，如 127.0.0.1:7897）
     --country <codes>            锁定出口国家，逗号分隔（如 US）
+    --ip <ips>                   锁定精确出口 IP，逗号分隔（或 none 清除）
+    --ai-tun=true|false          启用 AI-Only 轻 TUN（198.19.0.0/16，默认 false）
     --system-proxy=true|false    接管系统 PAC 分流（默认 true）
     --shell-env=true|false       写入/清理 ~/.zshrc 接管段（默认 true）
     --update-ruleset=true|false  同步最新官方 AI 域名名单（默认 true）
     --dry-run                    仅输出变更差异，不写入配置
     --allow-unsafe               允许覆盖安全护栏（默认禁止）
+  clash inspect|link|unlink    检测、一键联动或撤销本机 Clash Verge AI 分流联动
+  self-check                   并发检测普通外网与 AI 防护出口连通性
+  ip-check [--force]           检测当前出口 IP 类型、风险分与三大 AI 风控状态
   ruleset update [--url <u >]  在线拉取并热更新 AI 域名名单
   provider list                查看已配置的服务及域名数量
   provider enable|disable <id> [--guard-only]

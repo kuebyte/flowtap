@@ -57,8 +57,12 @@ type SetupOptions struct {
 	FallbackSet      bool
 	Countries        []string
 	CountriesSet     bool
+	AllowedIPs       []string
+	AllowedIPsSet    bool
 	FailClosed       bool
 	FailClosedSet    bool
+	AITun            bool
+	AITunSet         bool
 	SystemProxy      bool
 	SystemProxySet   bool
 	ShellEnv         bool
@@ -96,14 +100,20 @@ func GuardConfigFromSnapshot(snap ipc.EventMessage) config.GuardConfig {
 		port = config.DefaultGuardListenPort
 	}
 	cfg := config.GuardConfig{
-		Enabled:          g.Enabled,
-		ListenPort:       port,
-		UpstreamAddr:     strings.TrimSpace(g.UpstreamAddr),
-		FallbackProxy:    strings.TrimSpace(g.FallbackProxy),
-		AllowedCountries: append([]string(nil), g.AllowedCountries...),
-		FailClosed:       g.FailClosed,
-		OnlyAllowedHosts: g.OnlyAllowedHosts,
-		SystemProxy:      g.SystemProxy,
+		Enabled:            g.Enabled,
+		ListenPort:         port,
+		UpstreamAddr:       strings.TrimSpace(g.UpstreamAddr),
+		FallbackProxy:      strings.TrimSpace(g.FallbackProxy),
+		AllowedCountries:   append([]string(nil), g.AllowedCountries...),
+		AllowedIPs:         append([]string(nil), g.AllowedIPs...),
+		FailClosed:         g.FailClosed,
+		StrictFailClosed:   g.StrictFailClosed,
+		KeepBlockingOnQuit: g.KeepBlockingOnQuit,
+		OnlyAllowedHosts:   g.OnlyAllowedHosts,
+		SystemProxy:        g.SystemProxy,
+		IntegrationMode:    strings.TrimSpace(g.IntegrationMode),
+		AITunEnabled:       g.AITunEnabled,
+		ClashTargetNode:    strings.TrimSpace(g.ClashTargetNode),
 	}
 	config.NormalizeGuardConfig(&cfg)
 	return cfg
@@ -141,7 +151,13 @@ func Analyze(snap ipc.EventMessage, env HostEnv) DoctorReport {
 
 	dedicated := findProxy(env.DetectedProxies, true, "")
 	general := findProxy(env.DetectedProxies, false, "")
-	hasVPN := env.HasVPN || (snap.Status != nil && snap.Status.Probe.TUNExit.IP != "")
+	// 仅当存在真实带 IPv4 的 VPN/TUN 网卡，或系统默认出口 IP 明确不同于物理网卡直连 IP 时，才判定存在 VPN/TUN。
+	// 避免普通宽带环境下 Probe.TUNExit 返回默认直连公网 IP 导致误判。
+	hasRealTUN := snap.Status != nil &&
+		snap.Status.Probe.TUNExit.IP != "" &&
+		snap.Status.Probe.DirectExit.IP != "" &&
+		snap.Status.Probe.TUNExit.IP != snap.Status.Probe.DirectExit.IP
+	hasVPN := env.HasVPN || hasRealTUN
 
 	// 1. Guard enabled & upstream availability
 	if !cur.Enabled {
@@ -200,12 +216,17 @@ func Analyze(snap ipc.EventMessage, env HostEnv) DoctorReport {
 	}
 
 	// 6. System PAC & ~/.zshrc shell env
-	if cur.Enabled && !cur.SystemProxy {
-		addFinding("warning", "system_proxy_off", "未开启系统代理按需分流（PAC）", "浏览器和桌面端 AI 应用不会自动走 FlowTap 出口锁。")
+	if cur.Enabled && snap.Status != nil && strings.TrimSpace(snap.Status.Guard.SystemProxyConflict) != "" {
+		addFinding("error", "system_proxy_conflict", "系统代理接管冲突，浏览器可能已绕过 FlowTap", snap.Status.Guard.SystemProxyConflict)
 	}
-	if !env.ShellEnv.Enabled {
+	clashLinked := snap.Status != nil && snap.Status.Guard.ClashLinked
+	aiTunActive := snap.Status != nil && snap.Status.Guard.AITunActive
+	if cur.Enabled && !cur.SystemProxy && !clashLinked && !aiTunActive {
+		addFinding("warning", "system_proxy_off", "未开启系统代理按需分流（PAC）", "浏览器和桌面端 AI 应用不会自动走 FlowTap 出口锁，建议开启 Clash 联动或 PAC 分流。")
+	}
+	if !env.ShellEnv.Enabled && !aiTunActive && !clashLinked {
 		addFinding("warning", "shell_env_off", "未接管终端环境变量（~/.zshrc）", "终端 CLI（claude / codex / agy / pi 等）可能绕过 FlowTap 防护出口。")
-	} else if env.ShellEnv.NeedsUpgrade {
+	} else if env.ShellEnv.Enabled && env.ShellEnv.NeedsUpgrade {
 		reason := "缺少小写代理变量、内网 NO_PROXY CIDR 或 NODE_USE_ENV_PROXY=1"
 		if env.ShellEnv.LegacySocks5 {
 			reason = "包含旧版 ALL_PROXY=socks5h://，会导致未装 socksio 的 Python httpx 报错"
@@ -338,7 +359,11 @@ func buildRecommendation(snap ipc.EventMessage, env HostEnv, cur config.GuardCon
 // PlanSetup computes and validates the target GuardConfig + shell state + structured diff.
 func PlanSetup(snap ipc.EventMessage, env HostEnv, opts SetupOptions) (SetupPlan, error) {
 	cur := GuardConfigFromSnapshot(snap)
-	hasVPN := env.HasVPN || (snap.Status != nil && snap.Status.Probe.TUNExit.IP != "")
+	hasRealTUN := snap.Status != nil &&
+		snap.Status.Probe.TUNExit.IP != "" &&
+		snap.Status.Probe.DirectExit.IP != "" &&
+		snap.Status.Probe.TUNExit.IP != snap.Status.Probe.DirectExit.IP
+	hasVPN := env.HasVPN || hasRealTUN
 	rec := buildRecommendation(snap, env, cur, hasVPN)
 
 	preset := strings.ToLower(strings.TrimSpace(opts.Preset))
@@ -407,6 +432,21 @@ func PlanSetup(snap ipc.EventMessage, env HostEnv, opts SetupOptions) (SetupPlan
 		target.AllowedCountries = append([]string(nil), rec.Countries...)
 	}
 
+	// Exact IP lock
+	if opts.AllowedIPsSet {
+		cleanIPs := make([]string, 0, len(opts.AllowedIPs))
+		for _, raw := range opts.AllowedIPs {
+			for part := range strings.SplitSeq(raw, ",") {
+				s := strings.TrimSpace(part)
+				if s == "" || strings.EqualFold(s, "none") || strings.EqualFold(s, "off") {
+					continue
+				}
+				cleanIPs = append(cleanIPs, s)
+			}
+		}
+		target.AllowedIPs = cleanIPs
+	}
+
 	// Fail-closed
 	if opts.FailClosedSet {
 		if !opts.FailClosed && !opts.AllowUnsafe {
@@ -415,6 +455,12 @@ func PlanSetup(snap ipc.EventMessage, env HostEnv, opts SetupOptions) (SetupPlan
 		target.FailClosed = opts.FailClosed
 	} else {
 		target.FailClosed = true
+	}
+	target.StrictFailClosed = target.FailClosed
+
+	// AI-Only 轻 TUN
+	if opts.AITunSet {
+		target.AITunEnabled = opts.AITun
 	}
 
 	// System PAC proxy
@@ -454,7 +500,9 @@ func diffSetup(cur config.GuardConfig, curShell ShellEnvState, target config.Gua
 	add("guard.upstream_addr", cur.UpstreamAddr, target.UpstreamAddr)
 	add("guard.fallback_proxy", fallbackDisplay(cur.FallbackProxy), fallbackDisplay(target.FallbackProxy))
 	add("guard.allowed_countries", strings.Join(cur.AllowedCountries, ","), strings.Join(target.AllowedCountries, ","))
+	add("guard.allowed_ips", strings.Join(cur.AllowedIPs, ","), strings.Join(target.AllowedIPs, ","))
 	add("guard.fail_closed", strconv.FormatBool(cur.FailClosed), strconv.FormatBool(target.FailClosed))
+	add("guard.ai_tun_enabled", strconv.FormatBool(cur.AITunEnabled), strconv.FormatBool(target.AITunEnabled))
 	add("guard.system_proxy", strconv.FormatBool(cur.SystemProxy), strconv.FormatBool(target.SystemProxy))
 
 	shellFrom := "disabled"

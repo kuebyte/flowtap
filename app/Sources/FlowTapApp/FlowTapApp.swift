@@ -35,6 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupStatusBar()
         setupPopover()
 
+        NotificationManager.shared.prepare()
+        NotificationManager.shared.onNotificationTapped = { [weak self] filter in
+            self?.openDashboardWindow(tab: .flows, filter: filter)
+        }
+
         store.onMenuBarStateDidChange = { [weak self] in
             self?.refreshStatusBarLabel()
         }
@@ -42,7 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.applyAppearance(pref)
         }
         store.onOpenMainWindow = { [weak self] in
-            self?.openDashboardWindow(tab: .exit, filter: nil)
+            self?.openDashboardWindow(tab: .overview, filter: nil)
         }
 
         applyAppearance(store.appearance)
@@ -50,7 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         // Open main window once on initial launch so the user immediately sees the UI,
         // while keeping FlowTap anchored in the macOS Menu Bar.
-        openDashboardWindow(tab: .exit, filter: nil)
+        openDashboardWindow(tab: .overview, filter: nil)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -92,25 +97,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let sum = store.currentSummary
-        let cc = String((sum.heroCountryCode.isEmpty ? "US" : sum.heroCountryCode).prefix(2)).uppercased()
+        let g = store.guardStatus
+        let rawCC = (g?.enabled == true && !(g?.upstreamExit.countryCode.isEmpty ?? true))
+            ? (g?.upstreamExit.countryCode ?? "US")
+            : (sum.heroCountryCode.isEmpty ? "US" : sum.heroCountryCode)
+        let cc = String(rawCC.prefix(2)).uppercased()
         let leakCount = sum.directCount
-        let hasLeak = leakCount > 0
+        let isTripped = g?.enabled == true && g?.state == "tripped"
+        let hasConflict = g?.enabled == true && !(g?.systemProxyConflict?.isEmpty ?? true)
+        let hasAlert = leakCount > 0 || isTripped
         let paused = !store.isMonitoring
 
         let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
         let redNS = NSColor(srgbRed: 1.0, green: 0.271, blue: 0.227, alpha: 1.0)
+        let amberNS = NSColor(srgbRed: 1.0, green: 0.624, blue: 0.039, alpha: 1.0)
         let greenNS = NSColor(srgbRed: 0.188, green: 0.820, blue: 0.345, alpha: 1.0)
         let pausedDotNS = NSColor.tertiaryLabelColor
         let pausedTextNS = NSColor.secondaryLabelColor
 
         switch store.menuBarFormat {
         case .dotCode:
-            // Always keep dot image + 2-char monospaced code: zero layout shift on toggle!
-            let dotColor = paused ? pausedDotNS : (hasLeak ? redNS : greenNS)
+            // 4 态圆点：红（熔断/直连泄露）、黄（系统代理冲突）、绿（正常防护/监听）、灰（已暂停）。
+            let dotColor = paused ? pausedDotNS : (hasAlert ? redNS : (hasConflict ? amberNS : greenNS))
             button.image = makeStatusDotImage(color: dotColor)
             let attrs: [NSAttributedString.Key: Any] = paused
                 ? [.font: font, .foregroundColor: pausedTextNS]
-                : (hasLeak ? [.font: font, .foregroundColor: redNS] : [.font: font])
+                : (hasAlert ? [.font: font, .foregroundColor: redNS] : (hasConflict ? [.font: font, .foregroundColor: amberNS] : [.font: font]))
             button.attributedTitle = NSAttributedString(string: " \(cc)", attributes: attrs)
 
         case .codeCount:
@@ -119,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let text = "\(cc) · \(countLabel)"
             let attrs: [NSAttributedString.Key: Any] = paused
                 ? [.font: font, .foregroundColor: pausedTextNS]
-                : (hasLeak ? [.font: font, .foregroundColor: redNS] : [.font: font])
+                : (hasAlert ? [.font: font, .foregroundColor: redNS] : [.font: font])
             button.attributedTitle = NSAttributedString(string: text, attributes: attrs)
 
         case .prefixCode:
@@ -127,7 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let text = paused ? "FT · --" : "FT · \(cc)"
             let attrs: [NSAttributedString.Key: Any] = paused
                 ? [.font: font, .foregroundColor: pausedTextNS]
-                : (hasLeak ? [.font: font, .foregroundColor: redNS] : [.font: font])
+                : (hasAlert ? [.font: font, .foregroundColor: redNS] : [.font: font])
             button.attributedTitle = NSAttributedString(string: text, attributes: attrs)
         }
     }

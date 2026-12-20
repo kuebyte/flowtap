@@ -147,6 +147,97 @@ func serviceProxyMatches(service, getterFlag, wantHost, wantPort string) bool {
 	return enabled == "yes" && host == wantHost && port == wantPort
 }
 
+// SystemProxyInspection 描述 macOS 当前真实系统代理与 FlowTap PAC 之间的状态或冲突。
+type SystemProxyInspection struct {
+	PACActive      bool
+	ConflictReason string
+}
+
+// InspectMacSystemProxy 检查 macOS 实际网络代理状态，识别两类常见问题：
+// 1. Clash 等软件关闭系统代理时顺手把活跃网卡（如 Wi-Fi）的 PAC 清空；
+// 2. 手动 HTTP/HTTPS/SOCKS 全局代理仍处于开启状态，导致浏览器绕过 FlowTap PAC。
+func InspectMacSystemProxy(listenPort int) SystemProxyInspection {
+	if listenPort <= 0 || listenPort > 65535 {
+		return SystemProxyInspection{}
+	}
+	out, err := exec.Command("/usr/sbin/scutil", "--proxy").Output()
+	if err != nil {
+		return SystemProxyInspection{}
+	}
+	return parseScutilProxyInspection(string(out), listenPort)
+}
+
+func parseScutilProxyInspection(scutilOutput string, listenPort int) SystemProxyInspection {
+	kv := make(map[string]string)
+	depth := 0
+	for line := range strings.SplitSeq(scutilOutput, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if strings.HasSuffix(line, "{") {
+			depth++
+			continue
+		}
+		if line == "}" {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth != 1 {
+			continue
+		}
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		kv[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+
+	pacPrefix := fmt.Sprintf("http://127.0.0.1:%d/proxy.pac", listenPort)
+	pacEnabled := kv["ProxyAutoConfigEnable"] == "1"
+	pacURL := kv["ProxyAutoConfigURLString"]
+	ownPAC := pacEnabled && strings.HasPrefix(pacURL, pacPrefix)
+
+	var manualAddr string
+	if kv["HTTPSEnable"] == "1" && kv["HTTPSProxy"] != "" && kv["HTTPSPort"] != "" {
+		manualAddr = kv["HTTPSProxy"] + ":" + kv["HTTPSPort"]
+	} else if kv["HTTPEnable"] == "1" && kv["HTTPProxy"] != "" && kv["HTTPPort"] != "" {
+		manualAddr = kv["HTTPProxy"] + ":" + kv["HTTPPort"]
+	} else if kv["SOCKSEnable"] == "1" && kv["SOCKSProxy"] != "" && kv["SOCKSPort"] != "" {
+		manualAddr = kv["SOCKSProxy"] + ":" + kv["SOCKSPort"]
+	}
+
+	if !ownPAC {
+		if manualAddr != "" {
+			return SystemProxyInspection{
+				PACActive:      false,
+				ConflictReason: fmt.Sprintf("活跃网卡的 FlowTap PAC 已被关闭，当前由 %s 接管系统代理", manualAddr),
+			}
+		}
+		if pacEnabled && pacURL != "" {
+			return SystemProxyInspection{
+				PACActive:      false,
+				ConflictReason: fmt.Sprintf("系统自动代理被其他 PAC 覆盖（%s）", pacURL),
+			}
+		}
+		return SystemProxyInspection{
+			PACActive:      false,
+			ConflictReason: "活跃网卡（如 Wi-Fi）的自动代理 PAC 已被外部关闭或清空",
+		}
+	}
+
+	if manualAddr != "" {
+		return SystemProxyInspection{
+			PACActive:      false,
+			ConflictReason: fmt.Sprintf("手动系统代理（%s）与 FlowTap PAC 同时开启，浏览器会绕过防护出口", manualAddr),
+		}
+	}
+
+	return SystemProxyInspection{PACActive: true}
+}
+
 func runNetworkSetup(args ...string) error {
 	out, err := exec.Command("/usr/sbin/networksetup", args...).CombinedOutput()
 	if err != nil {

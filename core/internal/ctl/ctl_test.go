@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/kouxh/flowtap/core/internal/audit"
+	"github.com/kouxh/flowtap/core/internal/clash"
 	"github.com/kouxh/flowtap/core/internal/config"
 	"github.com/kouxh/flowtap/core/internal/guard"
 	"github.com/kouxh/flowtap/core/internal/ipc"
@@ -285,6 +286,21 @@ func (m *mockDaemonHandler) ProbeGuard(context.Context) ipc.StatusPayload {
 }
 func (m *mockDaemonHandler) ClearFlows()     {}
 func (m *mockDaemonHandler) RequestRestart() {}
+func (m *mockDaemonHandler) ClashInspect(context.Context) clash.InspectResult {
+	return clash.InspectResult{}
+}
+func (m *mockDaemonHandler) ClashApplyLink(context.Context, string, int) (string, clash.InspectResult, error) {
+	return "ok", clash.InspectResult{Linked: true}, nil
+}
+func (m *mockDaemonHandler) ClashRemoveLink(context.Context) (string, clash.InspectResult, error) {
+	return "ok", clash.InspectResult{Linked: false}, nil
+}
+func (m *mockDaemonHandler) SelfCheck(context.Context) ipc.SelfCheckResult {
+	return ipc.SelfCheckResult{GeneralOK: true, AIOK: true}
+}
+func (m *mockDaemonHandler) CheckIPQuality(context.Context, bool) probe.IPQualityReport {
+	return probe.IPQualityReport{IP: "198.51.100.42", RiskLevel: "low", RiskScore: 0, SummaryBadge: "住宅 IP · 低风险"}
+}
 
 func TestCLIEndToEndWithIPCServer(t *testing.T) {
 	// Keep Unix socket path short (<104 bytes on macOS sun_path limit).
@@ -400,5 +416,49 @@ func TestCLIEndToEndWithIPCServer(t *testing.T) {
 	code, rb := run("rollback", "--json")
 	if code != 0 || rb["ok"] != true || h.rollbackCnt != 1 {
 		t.Fatalf("expected rollback success, code=%d rb=%v cnt=%d", code, rb, h.rollbackCnt)
+	}
+}
+
+func TestAnalyzeNoFalseVPNWhenTUNEqualsDirect(t *testing.T) {
+	snap := sampleSnapshot(guard.Status{
+		Enabled:             true,
+		ListenAddr:          "127.0.0.1:18900",
+		UpstreamAddr:        "127.0.0.1:17890",
+		FallbackProxy:       "127.0.0.1:7897",
+		AllowedCountries:    []string{"US"},
+		FailClosed:          true,
+		SystemProxy:         true,
+		SystemProxyConflict: "活跃网卡（如 Wi-Fi）的自动代理 PAC 已被外部关闭或清空",
+		Healthy:             true,
+		State:               guard.StateReady,
+	}, nil, nil)
+	// 无 VPN 时，Probe.TUNExit 与 DirectExit 返回同一公网直连 IP，不得误判 VPN 在线。
+	snap.Status.Probe.TUNExit = probe.ExitInfo{IP: "114.114.114.114", CountryCode: "CN"}
+	snap.Status.Probe.DirectExit = probe.ExitInfo{IP: "114.114.114.114", CountryCode: "CN"}
+
+	env := HostEnv{
+		DetectedProxies: []DetectedProxy{
+			{Address: "127.0.0.1:17890", Port: 17890, Label: "独立专线", Dedicated: true},
+			{Address: "127.0.0.1:7897", Port: 7897, Label: "默认分流口", Dedicated: false},
+		},
+		HasVPN:   false,
+		ShellEnv: ShellEnvState{Path: "/tmp/.zshrc", Enabled: true, ListenPort: 18900},
+	}
+
+	report := Analyze(snap, env)
+	if report.Recommendation.Preset != PresetProxyFallback {
+		t.Fatalf("expected proxy-fallback when TUNExit==DirectExit and HasVPN=false, got %q", report.Recommendation.Preset)
+	}
+	if report.Healthy {
+		t.Fatalf("expected unhealthy report when systemProxyConflict is present")
+	}
+	foundConflict := false
+	for _, f := range report.Findings {
+		if f.Code == "system_proxy_conflict" && f.Severity == "error" {
+			foundConflict = true
+		}
+	}
+	if !foundConflict {
+		t.Fatalf("expected system_proxy_conflict error finding, got %+v", report.Findings)
 	}
 }

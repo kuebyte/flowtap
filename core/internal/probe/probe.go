@@ -10,6 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -845,15 +848,29 @@ func (m *Manager) refreshClash(ctx context.Context) {
 	var targets []string
 	if cfgAddr != "" {
 		targets = []string{cfgAddr}
-	} else if currentActive && currentAPI != "" {
-		targets = []string{currentAPI}
-		for _, c := range candidates {
-			if c != currentAPI {
-				targets = append(targets, c)
+	} else {
+		// 仅在使用默认候选列表时自动扫描 Clash Verge Unix Socket，确保单测覆盖 clashCandidates 时完全确定。
+		var all []string
+		if slices.Equal(candidates, defaultClashCandidates) {
+			if matches, err := filepath.Glob("/var/run/clash-verge-service/users/*/verge-mihomo.sock"); err == nil {
+				for _, m := range matches {
+					if info, statErr := os.Stat(m); statErr == nil && (info.Mode()&os.ModeSocket) != 0 {
+						all = append(all, "unix://"+m)
+					}
+				}
 			}
 		}
-	} else {
-		targets = candidates
+		all = append(all, candidates...)
+		if currentActive && currentAPI != "" {
+			targets = append(targets, currentAPI)
+			for _, c := range all {
+				if c != currentAPI {
+					targets = append(targets, c)
+				}
+			}
+		} else {
+			targets = all
+		}
 	}
 
 	timeout := clashPollTimeout
@@ -861,19 +878,26 @@ func (m *Manager) refreshClash(ctx context.Context) {
 		timeout = clashDetectTimeout
 	}
 
-	tr := &http.Transport{
-		Proxy:             nil,
-		DialContext:       (&net.Dialer{Timeout: timeout, KeepAlive: -1}).DialContext,
-		DisableKeepAlives: true,
-	}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: timeout}
-
 	for _, base := range targets {
 		if ctx.Err() != nil {
 			return
 		}
-		resp, err := fetchClashConnections(ctx, client, base, secret)
+		tr := &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+		}
+		reqBase := base
+		if sockPath, ok := strings.CutPrefix(base, "unix://"); ok {
+			tr.DialContext = func(dctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: timeout, KeepAlive: -1}).DialContext(dctx, "unix", sockPath)
+			}
+			reqBase = "http://localhost"
+		} else {
+			tr.DialContext = (&net.Dialer{Timeout: timeout, KeepAlive: -1}).DialContext
+		}
+		client := &http.Client{Transport: tr, Timeout: timeout}
+		resp, err := fetchClashConnections(ctx, client, reqBase, secret)
+		tr.CloseIdleConnections()
 		if err != nil {
 			continue
 		}

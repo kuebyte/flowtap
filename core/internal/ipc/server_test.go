@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/kouxh/flowtap/core/internal/audit"
+	"github.com/kouxh/flowtap/core/internal/clash"
 	"github.com/kouxh/flowtap/core/internal/config"
+	"github.com/kouxh/flowtap/core/internal/probe"
 )
 
 type fakeHandler struct {
@@ -46,6 +48,21 @@ func (f *fakeHandler) ProbeGuard(ctx context.Context) StatusPayload {
 }
 func (f *fakeHandler) ClearFlows()     { f.flows = nil }
 func (f *fakeHandler) RequestRestart() {}
+func (f *fakeHandler) ClashInspect(context.Context) clash.InspectResult {
+	return clash.InspectResult{}
+}
+func (f *fakeHandler) ClashApplyLink(context.Context, string, int) (string, clash.InspectResult, error) {
+	return "ok", clash.InspectResult{Linked: true}, nil
+}
+func (f *fakeHandler) ClashRemoveLink(context.Context) (string, clash.InspectResult, error) {
+	return "ok", clash.InspectResult{Linked: false}, nil
+}
+func (f *fakeHandler) SelfCheck(context.Context) SelfCheckResult {
+	return SelfCheckResult{GeneralOK: true, AIOK: true}
+}
+func (f *fakeHandler) CheckIPQuality(context.Context, bool) probe.IPQualityReport {
+	return probe.IPQualityReport{IP: "198.51.100.42", RiskLevel: "low", RiskScore: 0, SummaryBadge: "住宅 IP · 低风险"}
+}
 
 func TestUnixSocketIPC(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "flowtapd.sock")

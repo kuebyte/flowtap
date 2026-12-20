@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 )
 
 type fakeHandler struct {
+	mu           sync.Mutex
 	monitoring   bool
 	flows        []audit.FlowRecord
 	providers    []config.AIProvider
@@ -24,17 +27,32 @@ type fakeHandler struct {
 }
 
 func (f *fakeHandler) Snapshot() (StatusPayload, []audit.FlowRecord, []config.AIProvider, []config.DomainRule, []config.DomainRule) {
-	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}, f.flows, f.providers, f.ignored, f.ignoredProcs
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true},
+		slices.Clone(f.flows),
+		slices.Clone(f.providers),
+		slices.Clone(f.ignored),
+		slices.Clone(f.ignoredProcs)
 }
-func (f *fakeHandler) SetMonitoring(enabled bool) { f.monitoring = enabled }
+func (f *fakeHandler) SetMonitoring(enabled bool) {
+	f.mu.Lock()
+	f.monitoring = enabled
+	f.mu.Unlock()
+}
 func (f *fakeHandler) ProbeNow(ctx context.Context) StatusPayload {
-	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}
+	f.mu.Lock()
+	mon := f.monitoring
+	f.mu.Unlock()
+	return StatusPayload{Monitoring: mon, GeoIPReady: true}
 }
 func (f *fakeHandler) UpdateProviders(p []config.AIProvider, ign, ignProcs []config.DomainRule) error {
-	f.providers = p
-	f.ignored = ign
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.providers = slices.Clone(p)
+	f.ignored = slices.Clone(ign)
 	if ignProcs != nil {
-		f.ignoredProcs = ignProcs
+		f.ignoredProcs = slices.Clone(ignProcs)
 	}
 	return nil
 }
@@ -44,9 +62,16 @@ func (f *fakeHandler) UpdateRuleset(ctx context.Context, customURL string) (stri
 func (f *fakeHandler) UpdateGuard(g config.GuardConfig) error { return nil }
 func (f *fakeHandler) Rollback() (string, error)              { return "已回滚", nil }
 func (f *fakeHandler) ProbeGuard(ctx context.Context) StatusPayload {
-	return StatusPayload{Monitoring: f.monitoring, GeoIPReady: true}
+	f.mu.Lock()
+	mon := f.monitoring
+	f.mu.Unlock()
+	return StatusPayload{Monitoring: mon, GeoIPReady: true}
 }
-func (f *fakeHandler) ClearFlows()     { f.flows = nil }
+func (f *fakeHandler) ClearFlows() {
+	f.mu.Lock()
+	f.flows = nil
+	f.mu.Unlock()
+}
 func (f *fakeHandler) RequestRestart() {}
 func (f *fakeHandler) ClashInspect(context.Context) clash.InspectResult {
 	return clash.InspectResult{}

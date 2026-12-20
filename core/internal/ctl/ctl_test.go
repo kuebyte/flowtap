@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/kouxh/flowtap/core/internal/audit"
@@ -229,6 +231,7 @@ export BAZ=1
 }
 
 type mockDaemonHandler struct {
+	mu           sync.Mutex
 	guardCfg     config.GuardConfig
 	providers    []config.AIProvider
 	ignoredDoms  []config.DomainRule
@@ -238,6 +241,8 @@ type mockDaemonHandler struct {
 }
 
 func (m *mockDaemonHandler) Snapshot() (ipc.StatusPayload, []audit.FlowRecord, []config.AIProvider, []config.DomainRule, []config.DomainRule) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return ipc.StatusPayload{
 		Monitoring:     true,
 		GeoIPReady:     true,
@@ -248,14 +253,14 @@ func (m *mockDaemonHandler) Snapshot() (ipc.StatusPayload, []audit.FlowRecord, [
 			ListenAddr:       "127.0.0.1:18900",
 			UpstreamAddr:     m.guardCfg.UpstreamAddr,
 			FallbackProxy:    m.guardCfg.FallbackProxy,
-			AllowedCountries: m.guardCfg.AllowedCountries,
+			AllowedCountries: slices.Clone(m.guardCfg.AllowedCountries),
 			FailClosed:       m.guardCfg.FailClosed,
 			SystemProxy:      m.guardCfg.SystemProxy,
 			Healthy:          true,
 			State:            guard.StateReady,
 			UpstreamExit:     probe.ExitInfo{IP: "198.51.100.42", CountryCode: "US"},
 		},
-	}, nil, m.providers, m.ignoredDoms, m.ignoredProcs
+	}, nil, slices.Clone(m.providers), slices.Clone(m.ignoredDoms), slices.Clone(m.ignoredProcs)
 }
 func (m *mockDaemonHandler) SetMonitoring(bool) {}
 func (m *mockDaemonHandler) ProbeNow(context.Context) ipc.StatusPayload {
@@ -263,22 +268,40 @@ func (m *mockDaemonHandler) ProbeNow(context.Context) ipc.StatusPayload {
 	return st
 }
 func (m *mockDaemonHandler) UpdateProviders(p []config.AIProvider, d, pr []config.DomainRule) error {
-	m.providers = p
-	m.ignoredDoms = d
-	m.ignoredProcs = pr
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.providers = slices.Clone(p)
+	m.ignoredDoms = slices.Clone(d)
+	m.ignoredProcs = slices.Clone(pr)
 	return nil
 }
 func (m *mockDaemonHandler) UpdateRuleset(context.Context, string) (string, error) {
+	m.mu.Lock()
 	m.rulesetCnt++
+	m.mu.Unlock()
 	return "已是最新名单 v2026.12.18.1", nil
 }
 func (m *mockDaemonHandler) UpdateGuard(g config.GuardConfig) error {
+	m.mu.Lock()
 	m.guardCfg = g
+	m.mu.Unlock()
 	return nil
 }
 func (m *mockDaemonHandler) Rollback() (string, error) {
+	m.mu.Lock()
 	m.rollbackCnt++
+	m.mu.Unlock()
 	return "已回滚到上一次配置备份", nil
+}
+func (m *mockDaemonHandler) getGuardCfg() config.GuardConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.guardCfg
+}
+func (m *mockDaemonHandler) getCounts() (rulesetCnt, rollbackCnt int, ignoredProcs []config.DomainRule) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.rulesetCnt, m.rollbackCnt, slices.Clone(m.ignoredProcs)
 }
 func (m *mockDaemonHandler) ProbeGuard(context.Context) ipc.StatusPayload {
 	st, _, _, _, _ := m.Snapshot()
@@ -371,7 +394,7 @@ func TestCLIEndToEndWithIPCServer(t *testing.T) {
 	if code != 0 || dry["dryRun"] != true {
 		t.Fatalf("expected dry-run success, code=%d dry=%v", code, dry)
 	}
-	if h.guardCfg.UpstreamAddr != "127.0.0.1:7897" {
+	if got := h.getGuardCfg(); got.UpstreamAddr != "127.0.0.1:7897" {
 		t.Fatalf("dry-run must not mutate guard config")
 	}
 
@@ -380,14 +403,14 @@ func TestCLIEndToEndWithIPCServer(t *testing.T) {
 	if code != 0 || applied["ok"] != true {
 		t.Fatalf("expected setup success, code=%d applied=%v", code, applied)
 	}
-	if h.guardCfg.UpstreamAddr != "127.0.0.1:17890" || h.guardCfg.FallbackProxy != "" {
-		t.Fatalf("expected upstream=17890 and direct fallback, got %+v", h.guardCfg)
+	if got := h.getGuardCfg(); got.UpstreamAddr != "127.0.0.1:17890" || got.FallbackProxy != "" {
+		t.Fatalf("expected upstream=17890 and direct fallback, got %+v", got)
 	}
 	if !InspectShellEnv(zshrc).Enabled {
 		t.Fatalf("expected setup to write ~/.zshrc")
 	}
-	if h.rulesetCnt != 1 {
-		t.Fatalf("expected ruleset update once, got %d", h.rulesetCnt)
+	if rsCnt, _, _ := h.getCounts(); rsCnt != 1 {
+		t.Fatalf("expected ruleset update once, got %d", rsCnt)
 	}
 
 	// 4. provider add-domain blocks *.googleapis.com guardrail
@@ -404,18 +427,18 @@ func TestCLIEndToEndWithIPCServer(t *testing.T) {
 
 	// 6. ignore-process add & rm
 	code, _ = run("ignore-process", "add", "my-emulator-*", "--json")
-	if code != 0 || len(h.ignoredProcs) != 1 {
-		t.Fatalf("expected ignore-process add, code=%d procs=%+v", code, h.ignoredProcs)
+	if _, _, procs := h.getCounts(); code != 0 || len(procs) != 1 {
+		t.Fatalf("expected ignore-process add, code=%d procs=%+v", code, procs)
 	}
 	code, _ = run("ignore-process", "rm", "my-emulator-*", "--json")
-	if code != 0 || len(h.ignoredProcs) != 0 {
-		t.Fatalf("expected ignore-process rm, code=%d procs=%+v", code, h.ignoredProcs)
+	if _, _, procs := h.getCounts(); code != 0 || len(procs) != 0 {
+		t.Fatalf("expected ignore-process rm, code=%d procs=%+v", code, procs)
 	}
 
 	// 7. rollback
 	code, rb := run("rollback", "--json")
-	if code != 0 || rb["ok"] != true || h.rollbackCnt != 1 {
-		t.Fatalf("expected rollback success, code=%d rb=%v cnt=%d", code, rb, h.rollbackCnt)
+	if _, rbCnt, _ := h.getCounts(); code != 0 || rb["ok"] != true || rbCnt != 1 {
+		t.Fatalf("expected rollback success, code=%d rb=%v cnt=%d", code, rb, rbCnt)
 	}
 }
 
